@@ -1,3 +1,4 @@
+#include "gpu/effects.h"
 #include "gpu/bloom.h"
 
 // Vulkan create-info structs are started from their sType alone.
@@ -153,24 +154,7 @@ struct State {
 State g;
 
 VkShaderModule module(const std::string &src, shaderc_shader_kind kind, const char *name) {
-  shaderc_compiler_t c = shaderc_compiler_initialize();
-  shaderc_compile_options_t o = shaderc_compile_options_initialize();
-  shaderc_compile_options_set_target_env(o, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
-  shaderc_compile_options_set_optimization_level(o, shaderc_optimization_level_performance);
-  shaderc_compilation_result_t r = shaderc_compile_into_spv(c, src.data(), src.size(), kind, name, "main", o);
-  VkShaderModule m = VK_NULL_HANDLE;
-  if (shaderc_result_get_compilation_status(r) != shaderc_compilation_status_success) {
-    log("gpu: bloom pass %s does not compile: %s", name, shaderc_result_get_error_message(r));
-  } else {
-    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    mi.codeSize = shaderc_result_get_length(r);
-    mi.pCode = reinterpret_cast<const uint32_t *>(shaderc_result_get_bytes(r));
-    if (vkCreateShaderModule(g.vk->device, &mi, nullptr, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
-  }
-  shaderc_result_release(r);
-  shaderc_compile_options_release(o);
-  shaderc_compiler_release(c);
-  return m;
+  return render::effect_module(src, kind, name);
 }
 
 VkPipeline compute(const char *pass) {
@@ -181,7 +165,7 @@ VkPipeline compute(const char *pass) {
               nullptr};
   ci.layout = g.clayout;
   VkPipeline p = VK_NULL_HANDLE;
-  if (vkCreateComputePipelines(g.vk->device, VK_NULL_HANDLE, 1, &ci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+  if (vkCreateComputePipelines(g.vk->device, render::effect_cache(), 1, &ci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
   vkDestroyShaderModule(g.vk->device, m, nullptr);
   return p;
 }
@@ -232,7 +216,7 @@ VkPipeline composite() {
     ci.pColorBlendState = &cb;
     ci.pDynamicState = &ds;
     ci.layout = g.glayout;
-    if (vkCreateGraphicsPipelines(g.vk->device, VK_NULL_HANDLE, 1, &ci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(g.vk->device, render::effect_cache(), 1, &ci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
   }
   if (vs) vkDestroyShaderModule(g.vk->device, vs, nullptr);
   if (fs) vkDestroyShaderModule(g.vk->device, fs, nullptr);
@@ -454,6 +438,8 @@ void step(VkCommandBuffer cmd, VkPipeline p, const Img &in, VkImageLayout in_lay
 }
 
 }  // namespace
+
+void warmup(const display::VkContext &vk) { init(vk); }
 
 bool wanted() { return gfx_settings().bloom && !g.failed; }
 

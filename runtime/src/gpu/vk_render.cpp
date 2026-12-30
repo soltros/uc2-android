@@ -1,6 +1,11 @@
+#include "gpu/mobile.h"
+#include "gpu/effects.h"
 #include <shaderc/shaderc.h>
 
 #include <algorithm>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -34,7 +39,11 @@ namespace {
 using namespace nv097;
 
 constexpr uint32_t VERTEX_BYTES = 16 * 16;  // 16 attributes x vec4
+#ifdef __ANDROID__
+constexpr VkDeviceSize RING_BYTES = 24ull << 20, STAGING_BYTES = 16ull << 20;
+#else
 constexpr VkDeviceSize RING_BYTES = 128ull << 20, STAGING_BYTES = 128ull << 20;
+#endif
 
 struct Image {
   VkImage img = VK_NULL_HANDLE;
@@ -77,7 +86,30 @@ struct Buffer {
   VkDeviceSize size = 0, used = 0;
 };
 
+// CPU recording may overlap the preceding GPU frame. The Xbox visibility
+// results must still be ready on time and only one submission uses the shared
+// render targets and swapchain semaphore at once.
+struct FrameSlot {
+  VkCommandBuffer cmd = VK_NULL_HANDLE, upload = VK_NULL_HANDLE;
+  VkFence fence = VK_NULL_HANDLE;
+  VkQueryPool timer = VK_NULL_HANDLE;
+  bool timed = false;
+  Buffer ring, staging;
+  std::vector<Buffer> retired;
+};
 struct R {
+  FrameSlot spare;
+  bool overlap = false, pending = false;
+  VkPipeline bound = VK_NULL_HANDLE;
+  VkQueryPool timer = VK_NULL_HANDLE;
+  bool timed = false;
+  uint64_t tick_mask = 0;
+  double tick_ns = 0;
+  mobile::Resolution resolution;
+  std::vector<Buffer> retired;
+  VkDescriptorSet last_set = VK_NULL_HANDLE;
+  VkDescriptorImageInfo last_images[4]{};
+  VkBuffer last_ring = VK_NULL_HANDLE;
   const display::VkContext *vk = nullptr;
   VkPhysicalDeviceMemoryProperties memprops{};
   VkDeviceSize ubo_align = 256;
@@ -179,9 +211,33 @@ bool make_buffer(Buffer *b, VkDeviceSize size, VkBufferUsageFlags usage) {
   ai.allocationSize = req.size;
   ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
   if (ai.memoryTypeIndex == ~0u || vkAllocateMemory(g.vk->device, &ai, nullptr, &b->mem) != VK_SUCCESS) return false;
-  vkBindBufferMemory(g.vk->device, b->buf, b->mem, 0);
-  vkMapMemory(g.vk->device, b->mem, 0, size, 0, reinterpret_cast<void **>(&b->map));
+  if (vkBindBufferMemory(g.vk->device, b->buf, b->mem, 0) != VK_SUCCESS ||
+      vkMapMemory(g.vk->device, b->mem, 0, size, 0, reinterpret_cast<void **>(&b->map)) != VK_SUCCESS)
+    return false;
   b->size = size;
+  return true;
+}
+
+void free_buffer(Buffer &b) {
+  if (b.map) vkUnmapMemory(g.vk->device, b.mem);
+  if (b.buf) vkDestroyBuffer(g.vk->device, b.buf, nullptr);
+  if (b.mem) vkFreeMemory(g.vk->device, b.mem, nullptr);
+  b = {};
+}
+
+// Keep recorded commands referencing the previous buffer valid until the fence.
+bool grow(Buffer &b, VkDeviceSize required) {
+  constexpr VkDeviceSize cap = 128ull << 20;
+  if (b.size >= cap || required > cap) return false;
+  Buffer next;
+  const auto usage = &b == &g.staging ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT :
+      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+  if (!make_buffer(&next, std::min(cap, std::max(required, b.size * 2)), usage)) {
+    free_buffer(next);
+    return false;
+  }
+  g.retired.push_back(b);
+  b = next;
   return true;
 }
 
@@ -259,6 +315,7 @@ void transition(VkCommandBuffer cmd, Image &im, VkImageLayout to) {
 
 void open_shader_cache(const VkPhysicalDeviceProperties &props);
 void preload_pipelines();
+void save_pipeline_cache();
 
 bool init_once() {
   if (g.vk || g.failed) return g.vk != nullptr;
@@ -276,7 +333,7 @@ bool init_once() {
     if (g.scale == 0.0f) {  // match the window: the nearest whole multiple of 480 lines
       uint32_t ww = 0, wh = 0;
       display::window_size(&ww, &wh);
-      g.scale = std::clamp(std::round(float(wh) / 480.0f), 1.0f, 8.0f);
+      g.scale = mobile::match_scale(ww, wh);
     }
     g.max_aniso = g.vk->anisotropy ? std::min(gs.anisotropy, props.limits.maxSamplerAnisotropy) : 1.0f;
   }
@@ -292,7 +349,7 @@ bool init_once() {
       vkGetDeviceProcAddr(g.vk->device, "vkCmdPushDescriptorSetKHR"));
   if (!g.push_descriptors) {
     log("gpu: vkCmdPushDescriptorSetKHR unavailable; using descriptor sets");
-    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768 * 2},
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768 * 2},
                                   {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768 * 4}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.maxSets = 32768;
@@ -329,7 +386,7 @@ bool init_once() {
   for (uint32_t i = 0; i < 6; i++) {
     b[i].binding = i;
     b[i].descriptorCount = 1;
-    b[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    b[i].descriptorType = i < 2 ? (g.push_descriptors ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     b[i].stageFlags = i == 0 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
   }
   VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -360,8 +417,58 @@ bool init_once() {
     qi.queryCount = R::QUERIES;
     if (vkCreateQueryPool(g.vk->device, &qi, nullptr, &g.queries) != VK_SUCCESS) g.queries = VK_NULL_HANDLE;
   }
+  g.resolution.ceiling = g.scale;
+  mobile::scale_pct = int(g.scale * 100 + 0.5f);
+#ifdef __ANDROID__
+  mobile::describe(std::string(props.deviceName) + "  Vulkan " +
+      std::to_string(VK_VERSION_MAJOR(props.apiVersion)) + "." + std::to_string(VK_VERSION_MINOR(props.apiVersion)) +
+      (g.vk->bc ? "  BC" : "  DXT decode") + (g.push_descriptors ? "  Push" : "  Sets") +
+      (g.vk->anisotropy ? "  AF" : ""));
+#endif
+  uint32_t families = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(g.vk->phys, &families, nullptr);
+  std::vector<VkQueueFamilyProperties> queues(families);
+  vkGetPhysicalDeviceQueueFamilyProperties(g.vk->phys, &families, queues.data());
+  const auto bits = queues[g.vk->qfamily].timestampValidBits;
+  if (bits && (gfx_settings().dynamic || mobile::option("UC2_OVERLAY", 0, 0, 1))) {
+    g.tick_mask = UINT64_MAX >> (64 - bits);
+    g.tick_ns = props.limits.timestampPeriod;
+    VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qi.queryCount = 2;
+    if (vkCreateQueryPool(g.vk->device, &qi, nullptr, &g.timer) != VK_SUCCESS) g.timer = VK_NULL_HANDLE;
+  }
+  if (g.push_descriptors && mobile::option("UC2_OVERLAP", 0, 0, 1)) {
+    FrameSlot &slot = g.spare;
+    VkQueryPoolCreateInfo timer{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    timer.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    timer.queryCount = 2;
+    g.overlap = vkAllocateCommandBuffers(g.vk->device, &cai, &slot.cmd) == VK_SUCCESS &&
+                vkAllocateCommandBuffers(g.vk->device, &cai, &slot.upload) == VK_SUCCESS &&
+                vkCreateFence(g.vk->device, &fci, nullptr, &slot.fence) == VK_SUCCESS &&
+                (!g.timer || vkCreateQueryPool(g.vk->device, &timer, nullptr, &slot.timer) == VK_SUCCESS) &&
+                make_buffer(&slot.ring, RING_BYTES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                            VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) &&
+                make_buffer(&slot.staging, STAGING_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    if (!g.overlap) {
+      free_buffer(slot.ring);
+      free_buffer(slot.staging);
+      if (slot.timer) vkDestroyQueryPool(g.vk->device, slot.timer, nullptr);
+      if (slot.fence) vkDestroyFence(g.vk->device, slot.fence, nullptr);
+      if (slot.cmd) vkFreeCommandBuffers(g.vk->device, g.pool, 1, &slot.cmd);
+      if (slot.upload) vkFreeCommandBuffers(g.vk->device, g.pool, 1, &slot.upload);
+      slot = {};
+    }
+  }
+  texpack::configure_bc(g.vk->bc);
   open_shader_cache(props);
+  mobile::progress = 0;
+  scaler::warmup(*g.vk);
+  if (g.depth_sampled) ssao::warmup(*g.vk);
+  if (gfx_settings().bloom) bloom::warmup(*g.vk);
   preload_pipelines();
+  mobile::progress = -1;
+  save_pipeline_cache();
   return true;
 }
 
@@ -395,10 +502,35 @@ void resolve_reports() {
   g.queries_used = 0;
 }
 
+void wait_previous() {
+  if (!g.pending) return;
+  vkWaitForFences(g.vk->device, 1, &g.spare.fence, VK_TRUE, UINT64_MAX);
+  g.pending = false;
+}
+
 void begin_frame() {
   if (g.recording) return;
+  if (g.overlap && g.frame) {
+    // collect_reports may already have waited during pacing.
+    if (g.reports_due) {
+      vkWaitForFences(g.vk->device, 1, &g.fence, VK_TRUE, UINT64_MAX);
+      resolve_reports();
+    }
+    std::swap(g.cmd, g.spare.cmd);
+    std::swap(g.upload, g.spare.upload);
+    std::swap(g.fence, g.spare.fence);
+    std::swap(g.timer, g.spare.timer);
+    std::swap(g.timed, g.spare.timed);
+    std::swap(g.ring, g.spare.ring);
+    std::swap(g.staging, g.spare.staging);
+    g.retired.swap(g.spare.retired);
+    g.pending = true;
+  }
   vkWaitForFences(g.vk->device, 1, &g.fence, VK_TRUE, UINT64_MAX);
   vkResetFences(g.vk->device, 1, &g.fence);
+  g.last_set = VK_NULL_HANDLE;
+  for (auto &old : g.retired) free_buffer(old);
+  g.retired.clear();
   if (g.set_pool) vkResetDescriptorPool(g.vk->device, g.set_pool, 0);
   for (Image &im : g.garbage[g.frame & 1]) destroy(im);
   g.garbage[g.frame & 1].clear();
@@ -411,6 +543,30 @@ void begin_frame() {
   vkBeginCommandBuffer(g.upload, &bi);
   resolve_reports();
   g.reports_due = false;
+  double ms = 0;
+  uint64_t ticks[2]{};
+  if (g.timed && vkGetQueryPoolResults(g.vk->device, g.timer, 0, 2, sizeof ticks, ticks,
+                                      sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+    ms = double((ticks[1] - ticks[0]) & g.tick_mask) * g.tick_ns * 1e-6;
+  g.timed = false;
+  if (g.timer) {
+    vkCmdResetQueryPool(g.cmd, g.timer, 0, 2);
+    vkCmdWriteTimestamp(g.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.timer, 0);
+    mobile::gpu_us = int(std::min(1000000.0, ms * 1000));
+  }
+  if (!gfx_settings().internal_scale) {
+    uint32_t w, h;
+    display::window_size(&w, &h);
+    g.resolution.ceiling = mobile::match_scale(w, h);
+    g.scale = gfx_settings().dynamic ? std::min(g.scale, g.resolution.ceiling) : g.resolution.ceiling;
+  }
+  if (gfx_settings().dynamic) {
+    const int limit = mobile::limit(gfx_settings().fps_limit, display::refresh_hz());
+    if (g.timer) g.scale = g.resolution.update(g.scale, ms, limit, mobile::thermal >= 3);
+    else g.scale = mobile::thermal >= 3 ? 1.f : g.resolution.ceiling;
+
+  }
+  mobile::scale_pct = int(g.scale * 100 + 0.5f);
   if (g.queries) vkCmdResetQueryPool(g.upload, g.queries, 0, R::QUERIES);
   if (g.dummy2d.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
     for (Image *im : {&g.dummy2d, &g.dummycube, &g.dummy3d}) {
@@ -440,6 +596,7 @@ void end_rendering() {
 void flush_midframe() {
   if (!g.recording) return;
   end_rendering();
+  wait_previous();
   vkEndCommandBuffer(g.upload);
   vkEndCommandBuffer(g.cmd);
   VkCommandBuffer cbs[2] = {g.upload, g.cmd};
@@ -449,6 +606,9 @@ void flush_midframe() {
   vkQueueSubmit(g.vk->queue, 1, &si, g.fence);
   vkWaitForFences(g.vk->device, 1, &g.fence, VK_TRUE, UINT64_MAX);
   vkResetFences(g.vk->device, 1, &g.fence);
+  g.last_set = VK_NULL_HANDLE;
+  for (auto &old : g.retired) free_buffer(old);
+  g.retired.clear();
   if (g.set_pool) vkResetDescriptorPool(g.vk->device, g.set_pool, 0);
   g.ring.used = g.staging.used = 0;
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -463,7 +623,8 @@ void flush_midframe() {
 // alloc() from the ring or staging, flushing the frame once when full.
 uint8_t *frame_alloc(Buffer &b, VkDeviceSize n, VkDeviceSize align, VkDeviceSize *off) {
   if (uint8_t *p = alloc(b, n, align, off)) return p;
-  if (n + align > b.size) return nullptr;  // never fits
+  if (grow(b, n)) return alloc(b, n, align, off);
+  if (n > b.size) return nullptr;
   flush_midframe();
   return alloc(b, n, align, off);
 }
@@ -487,7 +648,7 @@ Target *target(std::unordered_map<uint32_t, Target> &map, uint32_t offset, uint3
   t.used_w = w;
   t.used_h = h;
   const VkImageUsageFlags usage =
-      depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | (g.depth_sampled ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u)
+      depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | (g.depth_sampled ? VkImageUsageFlags(VK_IMAGE_USAGE_SAMPLED_BIT) : 0u)
             : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   if (!make_image(&t.im, depth ? g.depth_format : VK_FORMAT_B8G8R8A8_UNORM, iw, ih, 1, false, usage, depth)) {
@@ -546,6 +707,7 @@ bool bind_targets(const KelvinState &s, const Surface &sf) {
   ri.pDepthAttachment = d ? &da : nullptr;
   ri.pStencilAttachment = d ? &da : nullptr;
   vkCmdBeginRendering(g.cmd, &ri);
+  g.bound = VK_NULL_HANDLE;
   g.rendering = true;
   return true;
 }
@@ -679,7 +841,7 @@ VkStencilOp stencil_op(uint32_t v) {
 
 struct PipeKey {
   uint64_t vs, fs;
-  uint32_t topology;
+  uint32_t topology, attributes;
   uint32_t blend_en, sfactor, dfactor, equation, color_mask;
   uint32_t depth_en, depth_func, depth_mask, has_depth;
   uint32_t stencil_en, stencil_func, stencil_fail, stencil_zfail, stencil_zpass;
@@ -701,12 +863,19 @@ VkPipeline pipeline(const PipeKey &k, VkShaderModule vsm, VkShaderModule fsm) {
   VkPipelineShaderStageCreateInfo st[2]{};
   st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vsm, "main"};
   st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fsm, "main"};
-  VkVertexInputBindingDescription bind{0, VERTEX_BYTES, VK_VERTEX_INPUT_RATE_VERTEX};
+  // Enabled attributes are packed per vertex. Disabled values live once
+  // per draw in a second, zero-stride binding.
+  VkVertexInputBindingDescription bindings[2] = {
+      {0, 0, VK_VERTEX_INPUT_RATE_VERTEX}, {1, 0, VK_VERTEX_INPUT_RATE_VERTEX}};
   VkVertexInputAttributeDescription attrs[16];
-  for (uint32_t i = 0; i < 16; i++) attrs[i] = {i, 0, VK_FORMAT_R32G32B32A32_SFLOAT, i * 16};
+  for (uint32_t i = 0; i < 16; i++) {
+    const bool active = k.attributes & (1u << i);
+    attrs[i] = {i, active ? 0u : 1u, VK_FORMAT_R32G32B32A32_SFLOAT, active ? bindings[0].stride : i * 16};
+    if (active) bindings[0].stride += 16;
+  }
   VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-  vi.vertexBindingDescriptionCount = 1;
-  vi.pVertexBindingDescriptions = &bind;
+  vi.vertexBindingDescriptionCount = 2;
+  vi.pVertexBindingDescriptions = bindings;
   vi.vertexAttributeDescriptionCount = 16;
   vi.pVertexAttributeDescriptions = attrs;
   VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -858,7 +1027,7 @@ void open_shader_cache(const VkPhysicalDeviceProperties &props) {
   // Sources are kept across builds; only a change in what they store (the
   // pipeline key, the pixel shader key, the program size) starts them anew.
   char stag[96];
-  std::snprintf(stag, sizeof stag, "sources 1|%zu|%zu|%u", sizeof(PipeKey), sizeof(psh::Key), VSH_SLOTS);
+  std::snprintf(stag, sizeof stag, "sources 2|%zu|%zu|%u", sizeof(PipeKey), sizeof(psh::Key), VSH_SLOTS);
   char sdir[64];
   std::snprintf(sdir, sizeof sdir, "shader-sources-%016llx", (unsigned long long)hash_bytes(stag, std::strlen(stag)));
   for (const auto &e : std::filesystem::directory_iterator(root, ec)) {
@@ -895,6 +1064,7 @@ void preload_pipelines() {
   for (size_t i = 0, off = 0; off + sizeof(PipeKey) <= list.size(); i++, off += sizeof(PipeKey)) {
     PipeKey k;
     std::memcpy(&k, list.data() + off, sizeof k);
+    if (total) mobile::progress = int(i * 100 / total);
     if (g.progress && (i % 16 == 0 || i + 1 == total)) g.progress(i, total);
     if (!g.vs.count(k.vs)) {
       if (VkShaderModule m = module_for('v', k.vs)) g.vs[k.vs] = m;
@@ -906,6 +1076,7 @@ void preload_pipelines() {
     if (g.pipelines.count(hash_bytes(&k, sizeof k))) continue;
     if (pipeline(k, g.vs[k.vs], g.fs[k.fs])) made++;
   }
+  mobile::progress = -1;
   if (g.progress) g.progress(total, total);
   g.preloading = false;
   save_pipeline_cache();
@@ -1034,11 +1205,21 @@ const Image *texture_for(const KelvinState &s, unsigned stage, psh::TexKind *kin
   *sign = d.sign;
   const uint64_t key = hash_bytes(&d, sizeof d);
   Tex &t = g.textures[key];
-  if (t.checked_frame == g.frame && t.im.img) return &t.im;
+  if (t.checked_frame == g.frame && t.im.img) {
+    if (stage < 4 && t.replaced) g_stage_rep[stage] = t.id;
+    return &t.im;
+  }
   const uint32_t size = texture::source_size(d);
   const uint8_t *src = uc2_mem + mem::KERNEL_WINDOW + (d.offset & 0x0FFFFFFFu);
   if ((d.offset & 0x0FFFFFFFu) + uint64_t(size) > (128u << 20)) return nullptr;
-  const uint64_t content = hash_memory(src, size);
+  // Different descriptors can point at the same immutable span in one flip.
+  // Revalidate next frame, including movies and animated textures.
+  static std::unordered_map<uint64_t, uint64_t> spans;
+  static uint64_t last = ~0ull;
+  if (last != g.frame) { spans.clear(); last = g.frame; }
+  const auto [it, fresh] = spans.try_emplace((uint64_t(d.offset) << 32) | size, 0);
+  if (fresh) it->second = hash_memory(src, size);
+  const uint64_t content = it->second;
   t.checked_frame = g.frame;
   if (t.im.img && t.content == content) {
     struct Note {
@@ -1082,9 +1263,11 @@ const Image *texture_for(const KelvinState &s, unsigned stage, psh::TexKind *kin
     }
   }
   t.content = content;
-  if (!expand_bc && texpack::eligible(d) && (texpack::packs_on() || texpack::dumping())) {
+  if (texpack::eligible(d) && (texpack::packs_on() || texpack::dumping())) {
     t.id = texture_id(d, content);
-    if (t.changes < 2) texpack::dump(t.id, d, data, offs);
+    auto decoded = d;
+    if (expand_bc) decoded.out = texture::Out::BGRA8;
+    if (t.changes < 2) texpack::dump(t.id, decoded, data, offs);
     if (const texpack::Replacement *r = texpack::find(t.id)) {
       if (upload_image(&t.im, r->out, r->w, r->h, r->levels, r->data, r->level_off, false, 1)) {
         t.replaced = true;
@@ -1172,6 +1355,16 @@ void fetch(const Attr &a, const uint8_t *p, float out[4]) {
       break;
     case 1:  // S1: normalized shorts
     case 5:  // S32K: shorts as they are
+#if defined(__aarch64__)
+      if (a.size == 4) {
+        int16x4_t raw;
+        std::memcpy(&raw, p, sizeof raw);
+        float32x4_t v = vcvtq_f32_s32(vmovl_s16(raw));
+        if (a.type == 1) v = vmaxq_f32(vdivq_f32(v, vdupq_n_f32(32767)), vdupq_n_f32(-1));
+        vst1q_f32(out, v);
+        break;
+      }
+#endif
       for (uint32_t i = 0; i < a.size; i++) {
         int16_t v;
         std::memcpy(&v, p + 2 * i, 2);
@@ -1249,14 +1442,16 @@ VkPrimitiveTopology expand(uint32_t prim, uint32_t n, std::vector<uint32_t> *ord
 // Indexed draws whose indices span a compact range convert that range;
 // otherwise each source position gets its own vertex.
 bool build_vertices(const KelvinState &s, VkPrimitiveTopology *topo, VkDeviceSize *off, VkDeviceSize *ioff,
-                    uint32_t *count) {
+                    uint32_t *count, uint32_t *mask) {
   Attr attrs[16];
   bool enabled[16];
   uint32_t inline_stride = 0;
   for (uint32_t i = 0; i < 16; i++) {
     const uint32_t f = s.r(VERTEX_ARRAY_FORMAT + 4 * i);
     attrs[i] = {f & 0xF, (f >> 4) & 0xF, f >> 8, s.r(VERTEX_ARRAY_OFFSET + 4 * i) & 0x0FFFFFFFu};
+    if (attrs[i].size > 4) return false;
     enabled[i] = attrs[i].size != 0;
+    if (enabled[i]) *mask |= 1u << i;
     if (enabled[i] && !s.inline_data.empty()) {
       attrs[i].offset = inline_stride;
       inline_stride += attr_bytes(attrs[i]);
@@ -1299,8 +1494,10 @@ bool build_vertices(const KelvinState &s, VkPrimitiveTopology *topo, VkDeviceSiz
   }
   if (consecutive) by_position = false;
   // Room for this draw's uniforms too, so they never flush the vertices away.
-  const VkDeviceSize vbytes = VkDeviceSize(nv) * VERTEX_BYTES, ibytes = VkDeviceSize(order.size()) * 4;
-  if (g.ring.used + vbytes + ibytes + 64 * 1024 > g.ring.size) flush_midframe();
+  const unsigned floats = 4 * __builtin_popcount(*mask);
+  const VkDeviceSize vbytes = VERTEX_BYTES + VkDeviceSize(nv) * floats * 4, ibytes = VkDeviceSize(order.size()) * 4;
+  const VkDeviceSize need = vbytes + ibytes + 64 * 1024;
+  if (g.ring.used + need > g.ring.size && !grow(g.ring, need)) flush_midframe();
   float *out = reinterpret_cast<float *>(alloc(g.ring, vbytes, 16, off));
   uint32_t *idx = out ? reinterpret_cast<uint32_t *>(alloc(g.ring, ibytes, 4, ioff)) : nullptr;
   if (!out || !idx) {
@@ -1309,14 +1506,13 @@ bool build_vertices(const KelvinState &s, VkPrimitiveTopology *topo, VkDeviceSiz
   }
   const uint8_t *inl = s.inline_data.empty() ? nullptr : reinterpret_cast<const uint8_t *>(s.inline_data.data());
   const size_t inl_bytes = s.inline_data.size() * 4;
+  std::memcpy(out, s.attr_default, VERTEX_BYTES);
+  out += VERTEX_BYTES / sizeof(float);
   for (uint32_t k = 0; k < nv; k++) {
     const uint32_t v = by_position ? src[k] : base + k;
-    float *o = out + size_t(k) * 64;
-    for (uint32_t i = 0; i < 16; i++) {
-      if (!enabled[i]) {
-        std::memcpy(o + 4 * i, s.attr_default[i], 16);
-        continue;
-      }
+    float *o = out + size_t(k) * floats;
+    for (uint32_t bits = *mask; bits; bits &= bits - 1) {
+      const unsigned i = __builtin_ctz(bits);
       const Attr &a = attrs[i];
       const uint8_t *p;
       if (inl) {
@@ -1328,7 +1524,8 @@ bool build_vertices(const KelvinState &s, VkPrimitiveTopology *topo, VkDeviceSiz
         if (at + 16 > (128u << 20)) return false;
         p = uc2_mem + mem::KERNEL_WINDOW + at;
       }
-      fetch(a, p, o + 4 * i);
+      fetch(a, p, o);
+      o += 4;
     }
   }
   if (by_position) {
@@ -1517,7 +1714,19 @@ void write_readback(uint32_t w, uint32_t h) {
 
 }  // namespace
 
-float scale() { return g.scale; }
+VkShaderModule effect_module(const std::string &source, shaderc_shader_kind kind, const char *name) {
+  const char tag = kind == shaderc_compute_shader ? 'C' : kind == shaderc_vertex_shader ? 'V' : 'F';
+  const uint64_t key = hash_bytes(source.data(), source.size());
+  if (auto m = cached_module(tag, key)) return m;
+  return compile(source, kind, name, tag, key);
+}
+
+VkPipelineCache effect_cache() {
+  if (g.vkcache) g.vkcache_dirty = true;
+  return g.vkcache;
+}
+
+float scale() { return float(mobile::scale_pct.load()) / 100; }
 
 namespace {
 void skip(const char *why) {
@@ -1675,7 +1884,8 @@ void draw(const KelvinState &s) {
     skip("no surface");
     return;
   }
-  const bool built = build_vertices(s, &topo, &voff, &ioff, &count);
+  uint32_t attributes = 0;
+  const bool built = build_vertices(s, &topo, &voff, &ioff, &count, &attributes);
   // A flush while building ended rendering: start it again.
   if (built && !g.rendering && !bind_targets(s, sf)) {
     skip("no surface");
@@ -1730,6 +1940,7 @@ void draw(const KelvinState &s) {
   k.vs = vh;
   k.fs = ph;
   k.topology = topo;
+  k.attributes = attributes;
   k.blend_en = s.r(BLEND_ENABLE);
   k.sfactor = s.r(BLEND_SFACTOR);
   k.dfactor = s.r(BLEND_DFACTOR);
@@ -1776,7 +1987,7 @@ void draw(const KelvinState &s) {
         std::snprintf(b, sizeof b, "c%d=(%g %g %g %g)", i, double(f[0]), double(f[1]), double(f[2]), double(f[3]));
         return std::string(b);
       };
-      const float *v0 = reinterpret_cast<const float *>(g.ring.map + voff);
+      const float *v0 = reinterpret_cast<const float *>(g.ring.map + voff + (attributes & 1 ? VERTEX_BYTES : 0));
       log("gpu: draw %d prim %u n %u surf %ux%u z %g: %s %s %s %s %s %s v0=(%g %g %g %g)", n, s.primitive, count,
           sf.guest_w, sf.guest_h, double(sf.zmax), c4(2).c_str(), c4(3).c_str(), c4(4).c_str(), c4(5).c_str(),
           c4(58).c_str(), c4(59).c_str(), double(v0[0]), double(v0[1]), double(v0[2]), double(v0[3]));
@@ -1816,23 +2027,41 @@ void draw(const KelvinState &s) {
     skip("no surface");
     return;
   }
-  vkCmdBindPipeline(g.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+  if (pipe != g.bound) {
+    vkCmdBindPipeline(g.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    g.bound = pipe;
+  }
   if (g.push_descriptors) {
     g.push_descriptors(g.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 6, w);
   } else {
-    VkDescriptorSet ds = VK_NULL_HANDLE;
-    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = g.set_pool;
-    ai.descriptorSetCount = 1;
-    ai.pSetLayouts = &g.dsl;
-    if (vkAllocateDescriptorSets(g.vk->device, &ai, &ds) != VK_SUCCESS) {
-      if (!g.sets_failed) log("gpu: descriptor set pool exhausted; dropping draws");
-      g.sets_failed = true;
-      return;
+    // Uniform offsets change every draw. Reuse the set for adjacent draws
+    // with identical texture views, samplers and ring storage.
+    bool hit = g.last_set && g.last_ring == g.ring.buf;
+    for (unsigned i = 0; hit && i < 4; ++i)
+      hit = imgs[i].imageView == g.last_images[i].imageView && imgs[i].sampler == g.last_images[i].sampler;
+    if (!hit) {
+      VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+      ai.descriptorPool = g.set_pool;
+      ai.descriptorSetCount = 1;
+      ai.pSetLayouts = &g.dsl;
+      VkDescriptorSet ds = VK_NULL_HANDLE;
+      if (vkAllocateDescriptorSets(g.vk->device, &ai, &ds) != VK_SUCCESS) {
+        if (!g.sets_failed) log("gpu: descriptor set pool exhausted; dropping draws");
+        g.sets_failed = true;
+        return;
+      }
+      for (auto &write : w) write.dstSet = ds;
+      for (unsigned i = 0; i < 2; ++i) {
+        w[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        bufs[i].offset = 0;
+      }
+      vkUpdateDescriptorSets(g.vk->device, 6, w, 0, nullptr);
+      g.last_set = ds;
+      g.last_ring = g.ring.buf;
+      std::copy_n(imgs, 4, g.last_images);
     }
-    for (uint32_t i = 0; i < 6; i++) w[i].dstSet = ds;
-    vkUpdateDescriptorSets(g.vk->device, 6, w, 0, nullptr);
-    vkCmdBindDescriptorSets(g.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &ds, 0, nullptr);
+    const uint32_t offsets[] = {uint32_t(vs_off), uint32_t(ps_off)};
+    vkCmdBindDescriptorSets(g.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &g.last_set, 2, offsets);
   }
   set_viewport_scissor(s);
   float bc[4];
@@ -1856,7 +2085,9 @@ void draw(const KelvinState &s) {
     units *= 16777216.0f / sf.zmax;
     vkCmdSetDepthBias(g.cmd, units, 0.0f, slope);
   }
-  vkCmdBindVertexBuffers(g.cmd, 0, 1, &g.ring.buf, &voff);
+  const VkBuffer bindings[] = {g.ring.buf, g.ring.buf};
+  const VkDeviceSize offsets[] = {voff + (attributes ? VERTEX_BYTES : 0), voff};
+  vkCmdBindVertexBuffers(g.cmd, 0, 2, bindings, offsets);
   vkCmdBindIndexBuffer(g.cmd, g.ring.buf, ioff, VK_INDEX_TYPE_UINT32);
   const bool counted = g.zpass && g.queries && g.queries_used < R::QUERIES;
   const uint32_t q = g.queries_used;
@@ -1951,6 +2182,7 @@ void flip(const KelvinState &s) {
   begin_frame();
   if (g.frame % 600 == 300) save_pipeline_cache();  // new pipelines this session
   end_rendering();
+  wait_previous();
   vkEndCommandBuffer(g.upload);
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;
@@ -1989,8 +2221,9 @@ void flip(const KelvinState &s) {
     const bool dump = dump_this_frame();
     if (dump) record_readback(shown->im, shown->used_w, shown->used_h);
     const bool run_done = record_run(shown->im, shown->used_w, shown->used_h);
+    g.timed = g.timer != VK_NULL_HANDLE;
     display::present(g.cmd, shown->im.img, shown->im.view, shown->used_w, shown->used_h, shown->im.w,
-                     shown->im.h, g.fence);
+                     shown->im.h, g.fence, g.timer);
     if (dump) write_readback(shown->used_w, shown->used_h);
     if (run_done) write_run();
   } else {

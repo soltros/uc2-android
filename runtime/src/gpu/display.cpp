@@ -1,3 +1,4 @@
+#include "gpu/mobile.h"
 #include "config.h"
 #include "gpu/display.h"
 
@@ -505,7 +506,7 @@ void run_events(bool (*done)()) {
       if (e.type == SDL_EVENT_DISPLAY_ORIENTATION || e.type == SDL_EVENT_WINDOW_RESIZED)
         g_resized = true;
 #endif
-      if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) read_refresh();
+      if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED) read_refresh();
       // Alt+Enter or F11: between fullscreen and a window.
       if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat &&
           (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
@@ -521,14 +522,7 @@ double view_aspect() {
   constexpr double kNarrow = 4.0 / 3.0;
   if (g_game_w * 3 != g_game_h * 4) return kNarrow;  // only a 4:3 back buffer is widened
   if (g_movie_full && now_ns() - g_movie_decoded_ns < 250'000'000) return kNarrow;
-  const std::string &a = gpu::gfx_settings().aspect;
-  double r = kNarrow;
-  if (a == "16:9") r = 16.0 / 9.0;
-  else if (a == "16:10") r = 16.0 / 10.0;
-  else if (a == "21:9") r = 21.0 / 9.0;
-  else if (a == "32:9") r = 32.0 / 9.0;
-  else if (a == "auto" && g_win_w && g_win_h) r = double(g_win_w) / double(g_win_h);
-  return std::clamp(r, kNarrow, 32.0 / 9.0);
+  return gpu::mobile::aspect(gpu::gfx_settings().aspect, g_win_w.load(), g_win_h.load());
 }
 
 void note_movie_opened(bool full_screen) { g_movie_full = full_screen; }
@@ -620,16 +614,18 @@ void present_clear(uint32_t argb) {
   pi.pSwapchains = &g_vk.swapchain;
   pi.pImageIndices = &idx;
   r = vkQueuePresentKHR(g_vk.queue, &pi);
+  if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) ++gpu::mobile::presented;
   check_surface(r);
 }
 
 const VkContext *vulkan() { return g_headless ? nullptr : &g_ctx; }
 
 bool present(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h, uint32_t iw, uint32_t ih,
-             VkFence done) {
+             VkFence done, VkQueryPool timer) {
   g_frames.fetch_add(1, std::memory_order_relaxed);
   std::lock_guard<std::mutex> lk(g_mu);
   auto submit_only = [&] {
+    if (timer) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timer, 1);
     vkEndCommandBuffer(cmd);
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
@@ -647,18 +643,13 @@ bool present(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, u
   VkImage dst = g_vk.images[idx];
   barrier_on(cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
              VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-  VkClearColorValue black{};
-  VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-  vkCmdClearColorImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
-  barrier_on(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-             VK_PIPELINE_STAGE_TRANSFER_BIT);
   // Letterboxed to the window at the picture's shape: the game's own (4:3),
   // the widened view's (the game draws its 640x480 picture squeezed for it),
   // or the window's (stretch).
   const uint32_t ww = g_vk.extent.width, wh = g_vk.extent.height;
+  const double view_ratio = view_aspect();
   const double aspect = gpu::gfx_settings().aspect == "stretch" ? double(ww) / double(wh)
-                        : view_aspect() > 4.0 / 3.0 + 0.01 ? view_aspect()
+                        : view_ratio > 4.0 / 3.0 + 0.01 ? view_ratio
                                                            : double(g_game_w) / double(g_game_h);
   uint32_t bw = ww, bh = uint32_t(ww / aspect);
   if (bh > wh) {
@@ -682,15 +673,30 @@ bool present(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, u
     filter = VK_FILTER_NEAREST;
   }
   const int32_t bx = int32_t((ww - bw) / 2), by = int32_t((wh - bh) / 2);
+  // No clear or write-after-write barrier when the blit overwrites every pixel.
+  if (bw != ww || bh != wh) {
+    VkClearColorValue black{};
+    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+    barrier_on(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT);
+  }
   VkImage from = image;
   VkImageLayout from_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
   uint32_t fw = w, fh = h;
-  if (view && gs.upscaler != gpu::Upscaler::Integer && gpu::scaler::wanted(w, h, bw, bh)) {
-    if (VkImage out = gpu::scaler::process(g_ctx, cmd, image, view, w, h, iw, ih, bw, bh)) {
+  uint32_t ow = bw, oh = bh;
+  if (gs.upscaler == gpu::Upscaler::Fsr1 && bw > w && bh > h) {
+    static const int pct = gpu::mobile::option("UC2_FSR_PERCENT", 100, 50, 100);
+    ow = std::max(w, bw * pct / 100);
+    oh = std::max(h, bh * pct / 100);
+  }
+  if (view && gpu::scaler::wanted(w, h, ow, oh) && gs.upscaler != gpu::Upscaler::Integer) {
+    if (VkImage out = gpu::scaler::process(g_ctx, cmd, image, view, w, h, iw, ih, ow, oh)) {
       from = out;
       from_layout = VK_IMAGE_LAYOUT_GENERAL;
-      fw = bw;
-      fh = bh;
+      fw = ow;
+      fh = oh;
     }
   }
   VkImageBlit blit{};
@@ -703,6 +709,7 @@ bool present(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, u
                  fw == bw && fh == bh ? VK_FILTER_NEAREST : filter);
   barrier_on(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
              VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+  if (timer) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timer, 1);
   vkEndCommandBuffer(cmd);
   const VkPipelineStageFlags wait = VK_PIPELINE_STAGE_TRANSFER_BIT;
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -724,6 +731,7 @@ bool present(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, u
   VkPresentIdKHR pidi{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &pid};
   if (g_present_wait) pi.pNext = &pidi;
   r = vkQueuePresentKHR(g_vk.queue, &pi);
+  if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) ++gpu::mobile::presented;
   if (g_present_wait && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) g_present_id.store(pid, std::memory_order_release);
   check_surface(r);
   return true;

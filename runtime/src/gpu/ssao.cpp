@@ -1,3 +1,4 @@
+#include "gpu/effects.h"
 #include "gpu/ssao.h"
 
 // Vulkan create-info structs are started from their sType alone.
@@ -40,10 +41,10 @@ const char *kAo =
     "}\n"
     "vec3 at(ivec2 q) { return pos(q, D(q)); }\n"
     "void main() {\n"
-    "  ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+    "  ivec2 tile = ivec2(gl_GlobalInvocationID.xy), p = tile * pc.sz.w;\n"
     "  if (p.x >= pc.sz.x || p.y >= pc.sz.y) return;\n"
     "  float d = D(p);\n"
-    "  if (d >= 0.99999) { imageStore(dst, p, vec4(1.0)); return; }\n"  // sky, nothing drawn
+    "  if (d >= 0.99999) { imageStore(dst, tile, vec4(1.0)); return; }\n"  // sky, nothing drawn
     "  vec3 c = pos(p, d);\n"
     // The surface's normal from its neighbours, each way from the side
     // nearer in depth (so the far side of a silhouette doesn't bend it).
@@ -54,7 +55,7 @@ const char *kAo =
     "  if (dot(n, c) > 0.0) n = -n;\n"
     "  float R = pc.prm.x;\n"
     "  float rpx = min(R / c.z * (0.5 * float(pc.sz.x) / pc.proj.x), 0.12 * float(pc.sz.y));\n"
-    "  if (rpx < 1.5) { imageStore(dst, p, vec4(1.0)); return; }\n"  // too far away to show
+    "  if (rpx < 1.5) { imageStore(dst, tile, vec4(1.0)); return; }\n"  // too far away to show
     // Samples on a golden-angle spiral over the disc the radius covers on
     // screen, turned per pixel (the blur evens the pattern out). Each counts
     // how far above the surface's plane it lies (the cosine of its angle to
@@ -73,7 +74,7 @@ const char *kAo =
     "    sum += fade * max(0.0, dot(v, n) * inversesqrt(vv + 1e-6) - pc.prm.z);\n"
     "  }\n"
     "  float ao = clamp(1.0 - pc.prm.y * sum / (float(N) * (1.0 - pc.prm.z)), 0.0, 1.0);\n"
-    "  imageStore(dst, p, vec4(ao, 0.0, 0.0, 1.0));\n"
+    "  imageStore(dst, tile, vec4(ao, 0.0, 0.0, 1.0));\n"
     "}\n";
 
 const char *kApplyVs =
@@ -98,11 +99,12 @@ const char *kApplyFs =
     "    for (int y = -2; y <= 2; y++)\n"
     "      for (int x = -2; x <= 2; x++) {\n"
     "        ivec2 q = clamp(p + ivec2(x, y), ivec2(0), pc.sz.xy - 1);\n"
+    "        q = (q / pc.sz.w) * pc.sz.w;\n"
     "        float w = max(0.0, 1.0 - abs(lin(texelFetch(depth, q, 0).r) - zc) / (0.02 * zc));\n"
-    "        s += texelFetch(ao, q, 0).r * w;\n"
+    "        s += texelFetch(ao, q / pc.sz.w, 0).r * w;\n"
     "        ws += w;\n"
     "      }\n"
-    "    a = s / ws;\n"
+    "    a = ws > 0.0 ? s / ws : 1.0;\n"
     "  }\n"
     "  if ((pc.sz.z & 1) != 0 && p.x < pc.sz.x / 2) a = 1.0;\n"
     "  o = vec4(vec3(a), 1.0);\n"
@@ -150,24 +152,7 @@ struct State {
 State g;
 
 VkShaderModule module(const std::string &src, shaderc_shader_kind kind, const char *name) {
-  shaderc_compiler_t c = shaderc_compiler_initialize();
-  shaderc_compile_options_t o = shaderc_compile_options_initialize();
-  shaderc_compile_options_set_target_env(o, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
-  shaderc_compile_options_set_optimization_level(o, shaderc_optimization_level_performance);
-  shaderc_compilation_result_t r = shaderc_compile_into_spv(c, src.data(), src.size(), kind, name, "main", o);
-  VkShaderModule m = VK_NULL_HANDLE;
-  if (shaderc_result_get_compilation_status(r) != shaderc_compilation_status_success) {
-    log("gpu: ambient occlusion pass %s does not compile: %s", name, shaderc_result_get_error_message(r));
-  } else {
-    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    mi.codeSize = shaderc_result_get_length(r);
-    mi.pCode = reinterpret_cast<const uint32_t *>(shaderc_result_get_bytes(r));
-    if (vkCreateShaderModule(g.vk->device, &mi, nullptr, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
-  }
-  shaderc_result_release(r);
-  shaderc_compile_options_release(o);
-  shaderc_compiler_release(c);
-  return m;
+  return render::effect_module(src, kind, name);
 }
 
 VkPipeline graphics(VkShaderModule vs, VkShaderModule fs, bool blend) {
@@ -221,7 +206,7 @@ VkPipeline graphics(VkShaderModule vs, VkShaderModule fs, bool blend) {
   ci.pDynamicState = &ds;
   ci.layout = g.glayout;
   VkPipeline p = VK_NULL_HANDLE;
-  if (vkCreateGraphicsPipelines(g.vk->device, VK_NULL_HANDLE, 1, &ci, nullptr, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
+  if (vkCreateGraphicsPipelines(g.vk->device, render::effect_cache(), 1, &ci, nullptr, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
   return p;
 }
 
@@ -282,7 +267,7 @@ bool init(const display::VkContext &vk) {
       ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, cs,
                   "main", nullptr};
       ci.layout = g.clayout;
-      if (vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &g.ao) != VK_SUCCESS) g.ao = VK_NULL_HANDLE;
+      if (vkCreateComputePipelines(dev, render::effect_cache(), 1, &ci, nullptr, &g.ao) != VK_SUCCESS) g.ao = VK_NULL_HANDLE;
     }
     if (vs && fs) {
       g.multiply = graphics(vs, fs, true);
@@ -387,6 +372,8 @@ void set_projection(float tan_x, float tan_y, float znear, float zfar) {
   g_near.store(znear, std::memory_order_relaxed);
 }
 
+void warmup(const display::VkContext &vk) { init(vk); }
+
 bool wanted() { return gfx_settings().ssao && !g.failed && g_near.load(std::memory_order_relaxed) > 0.0f; }
 
 bool bind_descriptors(VkCommandBuffer cmd, VkDescriptorSetLayout layout, VkPipelineLayout pl,
@@ -413,7 +400,9 @@ bool bind_descriptors(VkCommandBuffer cmd, VkDescriptorSetLayout layout, VkPipel
 
 bool apply(const display::VkContext &vk, VkCommandBuffer cmd, VkImageView depth, VkImageView color, uint32_t w,
            uint32_t h) {
-  if (!wanted() || !w || !h || !init(vk) || !ensure_image(w, h)) return false;
+  const unsigned stride = gfx_settings().half_ao ? 2 : 1;
+  const unsigned aw = (w + stride - 1) / stride, ah = (h + stride - 1) / stride;
+  if (!wanted() || !w || !h || !init(vk) || !ensure_image(aw, ah)) return false;
   if (g.pool) vkResetDescriptorPool(vk.device, g.pool, 0);
   const GfxSettings &s = gfx_settings();
   static const bool split = std::getenv("UC2_SSAO_SPLIT") && *std::getenv("UC2_SSAO_SPLIT") == '1';
@@ -427,6 +416,7 @@ bool apply(const display::VkContext &vk, VkCommandBuffer cmd, VkImageView depth,
   pc.proj[3] = 1.0f - n / f;
   pc.sz[0] = int32_t(w);
   pc.sz[1] = int32_t(h);
+  pc.sz[3] = int32_t(stride);
   pc.sz[2] = (split ? 1 : 0) | (show == 1 ? 2 : 0) | (show == 2 ? 4 : 0);
   pc.prm[0] = s.ssao_radius;
   pc.prm[1] = s.ssao_strength;
@@ -453,7 +443,7 @@ bool apply(const display::VkContext &vk, VkCommandBuffer cmd, VkImageView depth,
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g.ao);
   if (!bind_descriptors(cmd, g.cdsl, g.clayout, VK_PIPELINE_BIND_POINT_COMPUTE, 2, wr)) return false;
   vkCmdPushConstants(cmd, g.clayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-  vkCmdDispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1);
+  vkCmdDispatch(cmd, (aw + 7) / 8, (ah + 7) / 8, 1);
   image_barrier(cmd, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 

@@ -1,3 +1,4 @@
+#include "gpu/effects.h"
 #include "gpu/scaler.h"
 
 // Vulkan create-info structs are started from their sType alone; the FSR
@@ -297,6 +298,17 @@ std::string glsl(const std::string &pass) {
     return s;
   }
   s += kDecl;
+  if (pass == "grade") return s + R"(
+void main() {
+  ivec2 p = pixel();
+  if (outside(p)) return;
+  vec3 v = texelFetch(src, p, 0).rgb;
+  vec3 params = uintBitsToFloat(pc.c0.xyz);
+  v = mix(vec3(dot(v, vec3(0.2126, 0.7152, 0.0722))), v, params.y);
+  v = clamp((v - 0.5) * params.x + 0.5, 0.0, 1.0);
+  imageStore(dst, p, vec4(pow(v, vec3(1.0 / params.z)), 1.0));
+}
+)";
   if (pass == "fxaa") return s + kFxaa;
   if (pass == "smaa_edges") return s + kSmaaEdges;
   if (pass == "smaa_weights") return s + kSmaaWeights;
@@ -334,7 +346,7 @@ struct State {
   VkDescriptorPool pool = VK_NULL_HANDLE;  // fallback sets when push descriptors are missing
   std::map<std::string, VkPipeline> pipes;
   std::set<std::string> broken;
-  Target tmp[3];   // anti-aliased, upscaled, sharpened
+  Target tmp[4];   // anti-aliased, upscaled, sharpened
   Target smaa[2];  // SMAA's edges and blend weights
   VkPhysicalDeviceMemoryProperties memprops{};
 };
@@ -396,31 +408,15 @@ VkPipeline pipeline(const std::string &pass) {
   if (it != g.pipes.end()) return it->second;
   if (g.broken.count(pass)) return VK_NULL_HANDLE;
   const std::string src = glsl(pass);
-  shaderc_compiler_t c = shaderc_compiler_initialize();
-  shaderc_compile_options_t o = shaderc_compile_options_initialize();
-  shaderc_compile_options_set_target_env(o, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
-  shaderc_compile_options_set_optimization_level(o, shaderc_optimization_level_performance);
-  shaderc_compilation_result_t r =
-      shaderc_compile_into_spv(c, src.data(), src.size(), shaderc_compute_shader, pass.c_str(), "main", o);
   VkPipeline p = VK_NULL_HANDLE;
-  if (shaderc_result_get_compilation_status(r) != shaderc_compilation_status_success) {
-    log("gpu: post-processing pass %s does not compile: %s", pass.c_str(), shaderc_result_get_error_message(r));
-  } else {
-    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    mi.codeSize = shaderc_result_get_length(r);
-    mi.pCode = reinterpret_cast<const uint32_t *>(shaderc_result_get_bytes(r));
-    VkShaderModule m = VK_NULL_HANDLE;
-    vkCreateShaderModule(g.vk->device, &mi, nullptr, &m);
+  if (VkShaderModule m = render::effect_module(src, shaderc_compute_shader, pass.c_str())) {
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main",
                 nullptr};
     ci.layout = g.layout;
-    if (vkCreateComputePipelines(g.vk->device, VK_NULL_HANDLE, 1, &ci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    if (vkCreateComputePipelines(g.vk->device, render::effect_cache(), 1, &ci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
     vkDestroyShaderModule(g.vk->device, m, nullptr);
   }
-  shaderc_result_release(r);
-  shaderc_compile_options_release(o);
-  shaderc_compiler_release(c);
   if (!p) {
     g.broken.insert(pass);
     return VK_NULL_HANDLE;
@@ -570,13 +566,30 @@ bool run(VkCommandBuffer cmd, const std::string &pass, VkImageView in, VkImageLa
 
 }  // namespace
 
+void warmup(const display::VkContext &vk) {
+  const auto &s = gfx_settings();
+  if (s.upscaler == Upscaler::Integer || !wanted(640, 480, 1280, 960) || !init(vk)) return;
+  if (s.aa == PostAA::Fxaa) pipeline("fxaa");
+  if (s.aa == PostAA::Smaa) {
+    pipeline("smaa_edges");
+    pipeline("smaa_weights");
+    pipeline("smaa_blend");
+  }
+  if (s.upscaler == Upscaler::Fsr1) pipeline("easu");
+  if (s.upscaler == Upscaler::Lanczos) pipeline("lanczos");
+  if (s.upscaler == Upscaler::Bicubic) pipeline("bicubic");
+  pipeline("bilinear");
+  if (s.sharpening > 0) pipeline("rcas");
+  if (s.grade()) pipeline("grade");
+}
+
 bool wanted(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) {
   const GfxSettings &s = gfx_settings();
   if (g.failed) return false;
   const bool resize = sw != dw || sh != dh;
   const bool filter = resize && (s.upscaler == Upscaler::Fsr1 || s.upscaler == Upscaler::Lanczos ||
                                  s.upscaler == Upscaler::Bicubic);
-  return s.aa != PostAA::Off || s.sharpening > 0.0f || filter;
+  return s.grade() || s.aa != PostAA::Off || s.sharpening > 0.0f || filter;
 }
 
 VkImage process(const display::VkContext &vk, VkCommandBuffer cmd, VkImage src, VkImageView view, uint32_t w,
@@ -660,6 +673,13 @@ VkImage process(const display::VkContext &vk, VkCommandBuffer cmd, VkImage src, 
     pc.c[0][0] = bits(k);
     pc.c[0][1] = half_bits(k) | (half_bits(k) << 16);
     step("rcas", g.tmp[2], cw, ch, pc);
+  }
+  if (ok && s.grade()) {
+    Push pc{};
+    pc.c[0][0] = bits(s.contrast);
+    pc.c[0][1] = bits(s.saturation);
+    pc.c[0][2] = bits(s.gamma);
+    step("grade", g.tmp[3], cw, ch, pc);
   }
   barrier(cmd, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
           VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

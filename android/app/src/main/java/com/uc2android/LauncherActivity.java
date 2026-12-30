@@ -22,6 +22,55 @@ public class LauncherActivity extends Activity {
     private static final int PICK_TREE = 1;
     private TextView status;
     private SharedPreferences prefs;
+    private void action(LinearLayout root, String title, Runnable run) {
+        Button button = new Button(this);
+        button.setText(title);
+        button.setOnClickListener(v -> run.run());
+        root.addView(button, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void clearShaders() {
+        File cache = new File(getCacheDir(), "uc2-native");
+        new Thread(() -> {
+            boolean success = true;
+            File[] dirs = cache.listFiles();
+            if (dirs != null) for (File dir : dirs) {
+                if (!dir.getName().matches("(shaders|shader-sources)-[a-f0-9]{16}")) continue;
+                File[] files = dir.listFiles();
+                if (files != null) for (File f : files) success &= f.delete();
+                success &= dir.delete();
+            }
+            String note = success ? "Shader cache cleared" : "Some cached files could not be deleted";
+            runOnUiThread(() -> android.widget.Toast.makeText(this, note, 0).show());
+        }).start();
+    }
+
+    private void export(Uri uri) {
+        String folder = prefs.getString("folder", null);
+        new Thread(() -> {
+            String result;
+            try (java.io.OutputStream out = getContentResolver().openOutputStream(uri)) {
+                String header = Build.MODEL + "  Android " + Build.VERSION.RELEASE + "\n" +
+                        prefs.getString("gpu", "GPU unknown") + "\n";
+                out.write(header.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                for (String name : new String[]{"launch.log", "uc2.log"}) {
+                    File log = new File(folder, "uc2-data/" + name);
+                    if (folder == null || !log.isFile()) continue;
+                    out.write(("\n--- " + name + " ---\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    try (java.io.RandomAccessFile in = new java.io.RandomAccessFile(log, "r")) {
+                        int size = (int)Math.min(524288, in.length());
+                        in.seek(in.length() - size);
+                        byte[] data = new byte[size];
+                        in.readFully(data);
+                        out.write(data);
+                    }
+                }
+                result = "Diagnostics exported";
+            } catch (Exception e) { result = "Export failed: " + e.getMessage(); }
+            String note = result;
+            runOnUiThread(() -> android.widget.Toast.makeText(this, note, 0).show());
+        }).start();
+    }
 
     @Override
     protected void onCreate(Bundle b) {
@@ -53,7 +102,18 @@ public class LauncherActivity extends Activity {
         play.setOnClickListener(v -> play());
         root.addView(play, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        setContentView(root);
+        action(root, "Graphics and controls", () -> new Graphics(this).show());
+        action(root, "Export diagnostics", () -> startActivityForResult(
+                new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
+                    .putExtra(Intent.EXTRA_TITLE, "uc2-diagnostics.txt"), 2));
+        action(root, "Clear shader cache", () -> new android.app.AlertDialog.Builder(this)
+                .setMessage("Delete cached shaders? The next launch may take longer.")
+                .setPositiveButton("Clear", (d, which) -> clearShaders())
+                .setNegativeButton("Cancel", null).show());
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(root);
+        setContentView(scroll);
         refresh();
     }
 
@@ -73,6 +133,7 @@ public class LauncherActivity extends Activity {
         } else {
             status.setText("Folder: " + folder + "\nISO: " + iso);
         }
+        if (prefs.contains("gpu")) status.append("\n" + prefs.getString("gpu", ""));
         boolean all = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
         if (!all)
             status.append("\nAll-files access is not granted: tap Choose game folder and allow it.");
@@ -96,6 +157,10 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if (req == 2 && res == RESULT_OK && data != null && data.getData() != null) {
+            export(data.getData());
+            return;
+        }
         if (req != PICK_TREE || res != RESULT_OK || data == null || data.getData() == null) return;
         String path = treeToPath(data.getData());
         if (path == null) {

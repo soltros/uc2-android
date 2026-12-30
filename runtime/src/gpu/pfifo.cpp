@@ -1,3 +1,5 @@
+#include "gpu/mobile.h"
+#include "gpu/display.h"
 #include "gpu/pfifo.h"
 
 #include <uc2rt/guest.h>
@@ -209,7 +211,7 @@ void pace_flip() {
       render::collect_reports();
     }
   } collect;
-  const int limit = gfx_settings().fps_limit;
+  const int limit = mobile::limit(gfx_settings().fps_limit, display::refresh_hz());
   if (limit <= 0) return;
   using clock = std::chrono::steady_clock;
   if (limit == 60) {

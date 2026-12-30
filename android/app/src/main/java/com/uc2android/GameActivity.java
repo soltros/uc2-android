@@ -21,6 +21,67 @@ public class GameActivity extends SDLActivity {
     private static final String TAG = "uc2android";
     private String iso;
     private String dataDir;
+    private static native String stats(int heat);
+    static native void controls(int buttons, int lx, int ly, int rx, int ry);
+    private static native void saveProfile();
+    private TouchPad pad;
+    private android.widget.TextView hud;
+    private Graphics graphics;
+    private long previous, frames;
+    private boolean profile;
+
+    private final Runnable update = new Runnable() {
+        @Override public void run() {
+            int heat = graphics.enabled("THERMAL", true)
+                ? getSystemService(android.os.PowerManager.class).getCurrentThermalStatus() : 0;
+            String[] f = stats(heat).split("[|]", 6);
+            long now = android.os.SystemClock.elapsedRealtime(), count = Long.parseLong(f[0]);
+            int percent = Integer.parseInt(f[3]);
+            String msg = percent >= 0 ? "Loading shaders  " + percent + "%" : "";
+            if (graphics.enabled("OVERLAY", false) && previous != 0 && now > previous) {
+                double fps = 1000.0 * (count - frames) / (now - previous);
+                msg += String.format(Locale.US, "%s%.1f FPS   %.1f ms   GPU %s   %s%%   %s dropped%s%n%s",
+                    msg.isEmpty() ? "" : "\n", fps, fps > 0 ? 1000 / fps : 0,
+                    f[1].equals("0") ? "—" : String.format(Locale.US, "%.1f ms", Integer.parseInt(f[1])/1000.0),
+                    f[2], f[4], heat >= 3 ? "   Hot" : "", f[5]);
+            }
+            android.content.SharedPreferences prefs = getSharedPreferences("launcher", MODE_PRIVATE);
+            if (!f[5].isEmpty() && !f[5].equals(prefs.getString("gpu", "")))
+                prefs.edit().putString("gpu", f[5]).apply();
+            hud.setText(msg);
+            hud.setVisibility(msg.isEmpty() ? android.view.View.INVISIBLE : android.view.View.VISIBLE);
+            previous = now;
+            frames = count;
+            hud.postDelayed(this, percent >= 0 ? 150 : 750);
+        }
+    };
+
+    private void installHud() {
+        try { stats(0); }
+        catch (UnsatisfiedLinkError e) { logStack("Rebuild libuc2rt.so", e); return; }
+        if (graphics.enabled("TOUCH", false)) {
+            pad = new TouchPad(this);
+            addContentView(pad, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        }
+        hud = new android.widget.TextView(this);
+        hud.setTextColor(0xffffffff);
+        hud.setBackgroundColor(0x99000000);
+        hud.setPadding(16, 6, 16, 6);
+        hud.setTextSize(12);
+        addContentView(hud, new android.widget.FrameLayout.LayoutParams(-2, -2,
+                android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL));
+        profile = true;
+    }
+
+    @Override
+    protected void onPause() {
+        if (hud != null) hud.removeCallbacks(update);
+        if (pad != null) pad.reset();
+        super.onPause();
+        if (profile) {
+            try { saveProfile(); } catch (UnsatisfiedLinkError absent) { profile = false; }
+        }
+    }
 
     private void log(String msg) {
         Log.i(TAG, msg);
@@ -49,7 +110,11 @@ public class GameActivity extends SDLActivity {
         dataDir = i.getStringExtra("data_dir");
         log("onCreate sdk=" + Build.VERSION.SDK_INT + " iso=" + iso + " dataDir=" + dataDir);
         try {
+            graphics = new Graphics(this);
+            try { graphics.apply(); }
+            catch (android.system.ErrnoException e) { logStack("settings", e); }
             super.onCreate(b);
+            installHud();
             log("onCreate super returned");
         } catch (Throwable t) {
             logStack("onCreate threw", t);
@@ -96,6 +161,7 @@ public class GameActivity extends SDLActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (hud != null) { previous = 0; hud.post(update); }
         log("onResume");
     }
 

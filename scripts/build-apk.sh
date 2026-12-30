@@ -26,7 +26,20 @@ cc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$cctriple"
 strip="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 jobs="$(nproc)"
 
+# Refresh both native libraries when the configured build is available.
+if [[ -f "$rt/CMakeCache.txt" ]]; then
+  cmake --build "$rt" --target main --parallel "$jobs"
+fi
 [ -f "$rt/libuc2rt.so" ] || { echo "$0: missing $rt/libuc2rt.so" >&2; exit 2; }
+
+nm="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+symbols="$("$nm" -D --defined-only "$rt/libuc2rt.so")"
+for method in controls stats; do
+  if [[ "$symbols" != *"Java_com_uc2android_GameActivity_$method"* ]]; then
+    echo "Rebuild the Android runtime: missing GameActivity.$method in $rt/libuc2rt.so" >&2
+    exit 2
+  fi
+done
 
 # 1. Lift the disc.
 cargo build --release -p xrecomp --manifest-path "$root/Cargo.toml" >/dev/null
@@ -74,10 +87,8 @@ if [ ! -f "$libs/libSDL3.so" ]; then
   cp -f "$prefix/lib/libSDL3.so" "$libs/libSDL3.so"
   "$strip" --strip-unneeded "$libs/libSDL3.so"
 fi
-if [ ! -f "$libs/libmain.so" ]; then
-  cp -f "$rt/libmain.so" "$libs/libmain.so"
-  "$strip" --strip-unneeded "$libs/libmain.so"
-fi
+cp -f "$rt/libmain.so" "$libs/libmain.so"
+"$strip" --strip-unneeded "$libs/libmain.so"
 
 gradle="${GRADLE:-$HOME/tools/gradle-8.7/bin/gradle}"
 build_type="${UC2_BUILD_TYPE:-debug}"

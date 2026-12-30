@@ -66,7 +66,7 @@ UC2RT_API const VkContext *vulkan();
 // `view` (may be VK_NULL_HANDLE: blit only) samples `image`, whose full size
 // is `iw` x `ih` (the frame is its top-left `w` x `h`).
 UC2RT_API bool present(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h, uint32_t iw,
-                       uint32_t ih, VkFence done);
+                       uint32_t ih, VkFence done, VkQueryPool timer = VK_NULL_HANDLE);
 
 // The window's drawable size in pixels (the swapchain's extent).
 UC2RT_API void window_size(uint32_t *width, uint32_t *height);

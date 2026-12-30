@@ -36,6 +36,8 @@ bool eligible(const texture::Desc &d);
 void dump(uint64_t id, const texture::Desc &d, const std::vector<uint8_t> &data,
           const std::vector<size_t> &level_off);
 
+void configure_bc(bool supported);
+
 struct Replacement {
   texture::Out out = texture::Out::BGRA8;
   uint32_t w = 0, h = 0, levels = 1;

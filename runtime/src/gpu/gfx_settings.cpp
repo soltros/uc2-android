@@ -1,6 +1,7 @@
 #include "gpu/gfx_settings.h"
 
 #include <cmath>
+#include "gpu/mobile.h"
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
@@ -45,7 +46,7 @@ GfxSettings load() {
   s.sharpening = float(gr["sharpening"].value_or(30.0)) / 100.0f;
   s.aa_name = gr["aa"].value_or(std::string("smaa"));
 #endif
-  const std::string tf = gr["texture_filter"].value_or(std::string("default"));
+  std::string tf = gr["texture_filter"].value_or(std::string("default"));
   s.anisotropy = float(gr["anisotropy"].value_or(16.0));
   s.lod_bias = float(gr["lod_bias"].value_or(0.0));
   s.shader_cache = gr["shader_cache"].value_or(true);
@@ -99,6 +100,14 @@ GfxSettings load() {
   if (const char *e = std::getenv("UC2_AA")) s.aa_name = e;
   if (env_off("UC2_SHADER_CACHE")) s.shader_cache = false;
 
+  if (const char *e = std::getenv("UC2_FILTER")) tf = e;
+  s.dynamic = mobile::option("UC2_DYNAMIC", 0, 0, 1);
+  s.half_ao = mobile::option("UC2_HALF_AO", 0, 0, 1);
+  s.contrast = mobile::option("UC2_CONTRAST", 100, 50, 150) / 100.f;
+  s.saturation = mobile::option("UC2_SATURATION", 100, 0, 200) / 100.f;
+  s.gamma = mobile::option("UC2_GAMMA", 100, 50, 150) / 100.f;
+  if (const char *e = std::getenv("UC2_AF")) s.anisotropy = float(std::atof(e));
+  if (const char *e = std::getenv("UC2_PACKS")) s.texture_packs = *e == '1';
   s.internal_scale = s.internal_scale <= 0.0f ? 0.0f : std::clamp(s.internal_scale, 1.0f, 8.0f);
   s.sharpening = std::clamp(s.sharpening, 0.0f, 1.0f);
   s.anisotropy = std::clamp(s.anisotropy, 1.0f, 16.0f);
@@ -118,7 +127,7 @@ GfxSettings load() {
   log("gpu: graphics: internal resolution %s, upscaler %s%s, sharpening %d%%, anti-aliasing %s%s, "
       "ambient occlusion %s, bloom %s, anisotropy %gx, LOD bias %g, texture filter %s, shader cache %s, aspect %s; frame rate limit %d, vsync %s, "
       "window %s; boot waits %s, blood %s",
-      s.internal_scale ? (std::to_string(int(s.internal_scale)) + "x").c_str() : "match window", u.c_str(),
+      s.internal_scale ? (std::to_string(s.internal_scale) + "x").c_str() : "match window", u.c_str(),
       u == "nis" ? " (not available: FSR 1)" : "", int(s.sharpening * 100.0f + 0.5f), s.aa_name.c_str(),
       msaa ? " (not available: SMAA)" : "", s.ssao ? ("on, " + std::to_string(int(s.ssao_strength * 100.0f + 0.5f)) + "%").c_str() : "off",
       s.bloom ? ("on, " + std::to_string(int(s.bloom_strength * 100.0f + 0.5f)) + "%").c_str() : "off",

@@ -15,6 +15,9 @@ enum class PostAA { Off, Fxaa, Smaa };
 enum class TexFilter { Default, Bilinear, Trilinear };
 
 struct GfxSettings {
+  bool dynamic = false, half_ao = false;
+  float contrast = 1, saturation = 1, gamma = 1;
+  bool grade() const { return contrast != 1 || saturation != 1 || gamma != 1; }
   float internal_scale = 2.0f;  // 0: match the window
   Upscaler upscaler = Upscaler::Fsr1;
   float sharpening = 0.3f;  // 0-1, AMD FSR 1 RCAS; 0 = off

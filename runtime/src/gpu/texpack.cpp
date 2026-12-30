@@ -2,6 +2,7 @@
 #include "gpu/texpack.h"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +26,7 @@
 namespace uc2rt::gpu::texpack {
 namespace {
 
+std::atomic<bool> native_bc{true};
 namespace fs = std::filesystem;
 
 std::string dump_dir() { return config().data_dir + "/dump/textures"; }
@@ -237,6 +239,29 @@ void worker() {
         log("texpack: %s could not be read (DDS: DXT1, DXT3, DXT5 or 32-bit)", path.c_str());
         r.reset();
       }
+      if (r && !native_bc && r->out != texture::Out::BGRA8) {
+        // Do all BC decoding on this worker before publishing the replacement.
+        constexpr size_t budget = 128u << 20;
+        std::vector<uint8_t> decoded;
+        uint32_t w = r->w, h = r->h;
+        for (auto &offset : r->level_off) {
+          if (!w || !h || w > (budget - decoded.size()) / 4 / h) {
+            decoded.clear();
+            break;
+          }
+          const size_t start = decoded.size();
+          decoded.resize(start + size_t(w) * h * 4);
+          decode_dxt(r->out, r->data.data() + offset, w, h, decoded.data() + start);
+          offset = start;
+          w = std::max(1u, w / 2);
+          h = std::max(1u, h / 2);
+        }
+        if (decoded.empty()) r.reset();
+        else {
+          r->out = texture::Out::BGRA8;
+          r->data.swap(decoded);
+        }
+      }
       std::lock_guard<std::mutex> lk(s.mu);
       if (r) s.n_loaded++;
       s.loaded[load] = std::move(r);
@@ -340,6 +365,8 @@ void dump_xpr(const std::string &path, const std::vector<uint8_t> &b, XprStats *
 }
 
 }  // namespace
+
+void configure_bc(bool supported) { native_bc = supported; }
 
 uint64_t content_hash(const uint8_t *p, size_t n) {
   constexpr uint64_t K = 0xFF51AFD7ED558CCDull;

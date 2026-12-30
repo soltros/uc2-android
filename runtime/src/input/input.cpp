@@ -1,3 +1,7 @@
+#include "gpu/mobile.h"
+#ifdef __ANDROID__
+#include <jni.h>
+#endif
 #include "input/input.h"
 
 #include "cpu/time.h"
@@ -82,6 +86,8 @@ void load_settings() {
   s.invert_y = c["invert_y"].value_or(false);
   s.deadzone_left = c["deadzone_left"].value_or(15.0) / 100.0;
   s.deadzone_right = c["deadzone_right"].value_or(15.0) / 100.0;
+  if (std::getenv("UC2_DEADZONE"))
+    s.deadzone_left = s.deadzone_right = gpu::mobile::option("UC2_DEADZONE", 15, 0, 40) / 100.0;
   s.vibration = c["vibration"].value_or(true);
   const std::string rc = c["response_curve"].value_or(std::string("original"));
   s.curve = rc == "exponential" ? 2.0 : rc == "smooth" ? 1.5 : 1.0;  // "linear" (older settings): original
@@ -120,7 +126,13 @@ void stick(double x, double y, double dz, int16_t *ox, int16_t *oy) {
   *oy = axis(y * k);
 }
 
+#ifdef __ANDROID__
+Pad touch;
+#endif
+
 void read_controllers() {
+  static const bool invert = gpu::mobile::option("UC2_INVERT", 0, 0, 1);
+  static const bool swap = gpu::mobile::option("UC2_SWAP", 0, 0, 1);
   for (int i = 0; i < 4; i++) {
     Pad p;
     SDL_Gamepad *g = g_pads[i];
@@ -150,6 +162,8 @@ void read_controllers() {
     // SDL's y axes point down, the Xbox's up.
     stick(ax(SDL_GAMEPAD_AXIS_LEFTX), -ax(SDL_GAMEPAD_AXIS_LEFTY), g_set.deadzone_left, &p.lx, &p.ly);
     stick(ax(SDL_GAMEPAD_AXIS_RIGHTX), -ax(SDL_GAMEPAD_AXIS_RIGHTY), g_set.deadzone_right, &p.rx, &p.ry);
+    if (invert) p.ry = int16_t(std::clamp(-int(p.ry), -32767, 32767));
+    if (swap) std::swap(p.analog[A], p.analog[B]);
     g_pad_state[i] = p;
   }
 }
@@ -390,6 +404,12 @@ bool get(unsigned port, Pad *out) {
     }
     if (g_wheel_up > 0) g_wheel_up--;
     if (g_wheel_down > 0) g_wheel_down--;
+#ifdef __ANDROID__
+    p.buttons |= touch.buttons;
+    for (unsigned i = 0; i < 8; ++i) p.analog[i] |= touch.analog[i];
+    if (touch.lx || touch.ly) { p.lx = touch.lx; p.ly = touch.ly; }
+    if (touch.rx || touch.ry) { p.rx = touch.rx; p.ry = touch.ry; }
+#endif
     scripted(&p);
   }
   *out = p;
@@ -403,4 +423,16 @@ void rumble(unsigned port, uint16_t left, uint16_t right) {
     if (g_pads[i] && unsigned(controller_port(i)) == port) SDL_RumbleGamepad(g_pads[i], left, right, 1000);
 }
 
+#ifdef __ANDROID__
+extern "C" JNIEXPORT void JNICALL
+Java_com_uc2android_GameActivity_controls(JNIEnv *, jclass, jint mask, jint lx, jint ly, jint rx, jint ry) {
+  std::lock_guard<std::mutex> lock(g_mu);
+  touch.buttons = uint16_t(mask & 255);
+  for (int i = 0; i < 8; ++i) touch.analog[i] = (mask & (256 << i)) ? 255 : 0;
+  touch.lx = int16_t(lx);
+  touch.ly = int16_t(ly);
+  touch.rx = int16_t(rx);
+  touch.ry = int16_t(ry);
+}
+#endif
 }  // namespace uc2rt::input
