@@ -85,7 +85,7 @@ void present_waiter() {
     VkResult r;
     {
       std::lock_guard<std::mutex> lk(g_sc_mu);
-      r = wait(g_vk.device, g_vk.swapchain, id, 20'000'000);
+      r = g_vk.swapchain ? wait(g_vk.device, g_vk.swapchain, id, 20'000'000) : VK_ERROR_OUT_OF_DATE_KHR;
     }
     if (r == VK_TIMEOUT) {
       // A present to a swapchain that was since replaced never completes.
@@ -172,9 +172,13 @@ bool pick_device() {
   return g_vk.phys != VK_NULL_HANDLE;
 }
 
+#ifdef __ANDROID__
+VkSurfaceTransformFlagBitsKHR surface_transform{};
+#endif
+
 bool create_swapchain() {
   VkSurfaceCapabilitiesKHR caps;
-  vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps);
+  if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps) != VK_SUCCESS) return false;
   uint32_t nf = 0;
   vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, nullptr);
   std::vector<VkSurfaceFormatKHR> fmts(nf);
@@ -206,6 +210,13 @@ bool create_swapchain() {
   ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
   ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
   ci.preTransform = caps.currentTransform;
+#ifdef __ANDROID__
+  // Both presentation paths write in window coordinates. The final blit
+  // scales and letterboxes but never pre-rotates. Let Android compose the
+  // upright image at currentExtent, including on landscape-native tablets.
+  if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+    ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+#endif
   ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
   // The Display tab's VSync: on = FIFO (every frame shown, evenly paced),
   // mailbox (vsynced, newest frame wins), off = immediate (may tear). FIFO
@@ -229,7 +240,18 @@ bool create_swapchain() {
   ci.oldSwapchain = g_vk.swapchain;
   VkSwapchainKHR sc;
   std::lock_guard<std::mutex> sc_lk(g_sc_mu);
-  if (vkCreateSwapchainKHR(g_vk.device, &ci, nullptr, &sc) != VK_SUCCESS) return false;
+  const VkResult result = vkCreateSwapchainKHR(g_vk.device, &ci, nullptr, &sc);
+  // Passing oldSwapchain retires it even when creation fails.
+  if (result != VK_SUCCESS) {
+    if (g_vk.swapchain) vkDestroySwapchainKHR(g_vk.device, g_vk.swapchain, nullptr);
+    g_vk.swapchain = VK_NULL_HANDLE;
+    return false;
+  }
+#ifdef __ANDROID__
+  surface_transform = caps.currentTransform;
+  log("display: Android surface transform=%u preTransform=%u",
+      unsigned(surface_transform), unsigned(ci.preTransform));
+#endif
   if (g_vk.swapchain) vkDestroySwapchainKHR(g_vk.device, g_vk.swapchain, nullptr);
   g_vk.swapchain = sc;
   uint32_t ni = 0;
@@ -479,6 +501,10 @@ void run_events(bool (*done)()) {
         ::_exit(0);
       }
       if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) g_resized = true;
+#ifdef __ANDROID__
+      if (e.type == SDL_EVENT_DISPLAY_ORIENTATION || e.type == SDL_EVENT_WINDOW_RESIZED)
+        g_resized = true;
+#endif
       if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) read_refresh();
       // Alt+Enter or F11: between fullscreen and a window.
       if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat &&
@@ -515,11 +541,36 @@ void set_game_size(uint32_t width, uint32_t height) {
   log("display: the game renders at %ux%u", width, height);
 }
 
+static bool refresh_swapchain() {
+  if (!g_resized.exchange(false)) return true;
+  vkDeviceWaitIdle(g_vk.device);
+  if (create_swapchain()) return true;
+  g_resized = true;  // Retry when rotation leaves the surface temporarily empty.
+  return false;
+}
+
+static void check_surface(VkResult r) {
+  if (r == VK_ERROR_OUT_OF_DATE_KHR) g_resized = true;
+  if (r != VK_SUBOPTIMAL_KHR || g_resized) return;
+#ifdef __ANDROID__
+  // Compositor rotation can remain suboptimal. Rebuilding an unchanged
+  // swapchain every frame would stall the GPU without improving the image.
+  VkSurfaceCapabilitiesKHR caps{};
+  if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps) == VK_SUCCESS &&
+      caps.currentTransform == surface_transform &&
+      (caps.currentExtent.width == UINT32_MAX ||
+       (caps.currentExtent.width == g_vk.extent.width && caps.currentExtent.height == g_vk.extent.height)))
+    return;
+#endif
+  g_resized = true;
+}
+
 // The next swapchain image, without waiting: the emulated GPU's flip must
 // never block on the host's display (a hidden or occluded window can hold
 // FIFO images for good). false: no image now; the frame is dropped.
 bool acquire(uint32_t *idx) {
   const VkResult r = vkAcquireNextImageKHR(g_vk.device, g_vk.swapchain, 0, g_vk.acquired, VK_NULL_HANDLE, idx);
+  if (r == VK_SUBOPTIMAL_KHR) check_surface(r);
   if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) return true;
   if (r == VK_ERROR_OUT_OF_DATE_KHR || r < 0) g_resized = true;
   return false;
@@ -529,10 +580,7 @@ void present_clear(uint32_t argb) {
   g_frames.fetch_add(1, std::memory_order_relaxed);
   if (g_headless) return;
   std::lock_guard<std::mutex> lk(g_mu);
-  if (g_resized.exchange(false)) {
-    vkDeviceWaitIdle(g_vk.device);
-    if (!create_swapchain()) return;
-  }
+  if (!refresh_swapchain()) return;
   vkWaitForFences(g_vk.device, 1, &g_vk.fence, VK_TRUE, UINT64_MAX);
   uint32_t idx = 0;
   if (!acquire(&idx)) return;
@@ -572,7 +620,7 @@ void present_clear(uint32_t argb) {
   pi.pSwapchains = &g_vk.swapchain;
   pi.pImageIndices = &idx;
   r = vkQueuePresentKHR(g_vk.queue, &pi);
-  if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) g_resized = true;
+  check_surface(r);
 }
 
 const VkContext *vulkan() { return g_headless ? nullptr : &g_ctx; }
@@ -589,10 +637,7 @@ bool present(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, u
     vkQueueSubmit(g_vk.queue, 1, &si, done);
     return false;
   };
-  if (g_resized.exchange(false)) {
-    vkDeviceWaitIdle(g_vk.device);
-    if (!create_swapchain()) return submit_only();
-  }
+  if (!refresh_swapchain()) return submit_only();
   uint32_t idx = 0;
   if (!acquire(&idx)) {
     g_dropped.fetch_add(1, std::memory_order_relaxed);
@@ -680,7 +725,7 @@ bool present(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, u
   if (g_present_wait) pi.pNext = &pidi;
   r = vkQueuePresentKHR(g_vk.queue, &pi);
   if (g_present_wait && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) g_present_id.store(pid, std::memory_order_release);
-  if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) g_resized = true;
+  check_surface(r);
   return true;
 }
 
