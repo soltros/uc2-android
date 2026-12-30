@@ -1,0 +1,45 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'com.uc2android'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.uc2android'
+        minSdk 30
+        targetSdk 30
+        versionCode 1
+        versionName '1.0.0'
+        ndk { abiFilters(System.getenv('UC2_ANDROID_ABI') ?: 'arm64-v8a') }
+    }
+    sourceSets {
+        main {
+            manifest.srcFile 'src/main/AndroidManifest.xml'
+            java.srcDirs = ['src/main/java']
+            jniLibs.srcDirs = ['src/main/jniLibs']
+        }
+    }
+    signingConfigs {
+        release {
+            if (System.getenv('UC2_KEYSTORE')) {
+                storeFile file(System.getenv('UC2_KEYSTORE'))
+                storePassword System.getenv('UC2_KEYSTORE_PASS')
+                keyAlias System.getenv('UC2_KEY_ALIAS')
+                keyPassword System.getenv('UC2_KEY_PASS')
+            }
+        }
+    }
+    buildTypes {
+        debug { debuggable true }
+        release {
+            minifyEnabled false
+            debuggable false
+            signingConfig System.getenv('UC2_KEYSTORE') ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+    packaging { jniLibs { useLegacyPackaging true } }
+    lint { checkReleaseBuilds false; abortOnError false }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
