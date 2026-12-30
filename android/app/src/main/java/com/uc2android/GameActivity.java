@@ -59,8 +59,8 @@ public class GameActivity extends SDLActivity {
 
     @Override
     public void setOrientationBis(int w, int h, boolean resizable, String hint) {
-        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_NOSENSOR);
-        log("orientation locked to nosensor landscape (SDL asked " + w + "x" + h + ")");
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR);
+        log("orientation follows sensor (SDL asked " + w + "x" + h + ")");
     }
 
     @Override
