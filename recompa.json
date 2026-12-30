@@ -1,0 +1,36 @@
+{
+  "$schema": "https://recompa.app/schema/recompa.json",
+  "format": 1,
+  "kind": "port",
+  "name": "Unreal Championship 2 Recompiled (Android)",
+  "game": "Unreal Championship 2: The Liandri Conflict",
+  "original_platform": "xbox",
+  "type": "recomp",
+  "upstream": "https://github.com/linuxopt/uc2-linux",
+  "license": "GPL-3.0",
+  "description": "Native Android recompilation of Unreal Championship 2: The Liandri Conflict for arm64 devices with Vulkan 1.3. Requires your own Xbox disc image and a controller.",
+  "genres": [
+    "action",
+    "shooter"
+  ],
+  "asset_pattern": "(?i)\\.apk$",
+  "assets": [
+    {
+      "id": "iso",
+      "label": "Unreal Championship 2 Xbox disc image",
+      "accepted": [
+        {
+          "sha1": "872ff91ce19e34501e7cff51b6f027c7c266b0ec",
+          "label": "USA/Europe",
+          "format": "iso"
+        }
+      ],
+      "delivery": {
+        "mode": "shared_folder",
+        "path": "/sdcard/uc2android",
+        "filename": "game.iso"
+      },
+      "instructions_md": "In the Unreal Championship 2 app, choose the uc2android folder on internal storage and press Play."
+    }
+  ]
+}

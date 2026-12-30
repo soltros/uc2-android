@@ -1,0 +1,314 @@
+name = "Unreal Championship 2 (USA, Europe) — Redump"
+xbe_sha1 = "1f6e3417b6a912b5d3503593fd54d9b7a92c4bd0"
+code_sections = [".text", "XMV", "D3DX", "DSOUND", "XNET", "XONLINE", "WMADEC", "XACTENG", "XGRPH", "D3D", "XPP"]
+# Entry points only the network code reaches, found when online play gave
+# the game a network link (docs/notes/m7-online-play.md):
+# - the targets of the jump table at 0x325a7c, an unrolled checksum loop
+#   entered at a computed position by packet length (the table sits after
+#   its code with its entries in reverse, which discovery does not take for
+#   a switch);
+# - callbacks whose addresses are only pushed or stored as immediates
+#   (0x3282a9, 0x328435, 0x3284d2, 0x348b7a, 0x348c16).
+extra_entries = [
+    0x003259e7, 0x003259ec, 0x003259f1, 0x003259f6, 0x003259fb, 0x00325a00,
+    0x00325a05, 0x00325a0a, 0x00325a0f, 0x00325a14, 0x00325a19, 0x00325a1e,
+    0x00325a23, 0x00325a28, 0x00325a2d, 0x003282a9, 0x00328435, 0x003284d2,
+    0x00348b7a, 0x00348c16,
+]
+# Speculative seeds that are data constants pointing strictly inside an
+# instruction of other code (misaligned decodes, never reached).
+exclude_functions = [0x000464a0, 0x00100af0]
+
+[functions]
+# CRT x87 load helper (`_fload`, double at [edx]): returns ZF=1 for a
+# NaN/infinity exponent (cmp at 0x2b7ce5, `test eax,0` at 0x2b7d17); the
+# caller at 0x2b385e branches on ZF right after the call (R55).
+[functions."0x002b7cdd"]
+name = "crt_fload"
+flags_live_out = true
+
+# The same helper with the double as a stack argument ([esp+4]); it returns
+# its NaN/infinity test in ZF the same way (cmp at 0x2b7d29) (R55).
+[functions."0x002b7d20"]
+name = "crt_fload_arg"
+flags_live_out = true
+
+# The boot sequence's intro-movie loop (play, present, until the XMV player
+# reports the end or a button skips it). Interim: the player is paced by
+# DirectSound, which is still stubbed, so the movie is skipped
+# (runtime/src/hle/movies.cpp) until M5 replaces DirectSound.
+[functions."0x0002ee50"]
+name = "intro_movie_loop"
+hle = "SkipMovie"
+
+# XAPI XMountUtilityDrive: reads the raw disk's cache-partition table and
+# formats/mounts a cache partition for Z:. Replaced by linking Z: to the
+# runtime's cache-partition directory (runtime/src/hle/xapi.cpp).
+[functions."0x00262dfb"]
+name = "XMountUtilityDrive"
+hle = "XMountUtilityDrive"
+
+# DirectSound: post a command to the audio (GP) DSP and wait for the DSP
+# firmware to clear its mailbox. The hook registers the mailbox so the
+# runtime acknowledges commands (runtime/src/hle/dsound.cpp).
+[functions."0x002f8d05"]
+name = "dsound_gp_command"
+hook = "DspCommandMailbox"
+
+# DirectSound's wait for a stopped voice (0x2fc900): it spins on the clock
+# until the hardware reports the voice idle, else forces the stop after 0.5 s.
+# The emulated voice processor has no idle report, so the hook makes the
+# timeout already due and DirectSound's own forced stop runs at once
+# (runtime/src/hle/dsound.cpp).
+[functions."0x002fc900"]
+name = "dsound_voice_stop_wait"
+hook = "DsoundStopWait"
+
+# XACT: is a packet of this stream voice still in flight. At the call made
+# when a voice runs out of data, a packet whose read already finished counts
+# as in flight, as its read would still be running on the console; otherwise
+# streamed music stopped after two packets (runtime/src/hle/dsound.cpp).
+[functions."0x00362d65"]
+name = "xact_stream_in_flight"
+hle = "XactStreamInFlight"
+
+# Widescreen ([graphics] aspect, runtime/src/hle/widescreen.cpp): the scene's
+# projection gets a wider horizontal field of view, the 2D canvas is laid out
+# wider (menus centred, the match HUD spread), and full-screen movies stay 4:3.
+[functions."0x001379c0"]
+name = "scene_projection"
+hook = "ProjectionEntry"
+hook_exit = "ProjectionExit"
+
+[functions."0x00099350"]
+name = "canvas_update"
+hook = "CanvasUpdateEntry"
+hook_exit = "CanvasUpdateExit"
+
+[functions."0x00142960"]
+name = "canvas_flush"
+hook = "CanvasFlush"
+
+[functions."0x00262187"]
+name = "xapi_create_file"
+hook = "MovieOpen"
+
+[functions."0x00030570"]
+name = "movie_decode_frame"
+hook = "MovieDecode"
+
+# The game's Sleep(ms): the boot screens' two fixed waits (about 9 s) are
+# skipped with [game] skip_boot_waits (runtime/src/hle/widescreen.cpp).
+[functions."0x00266885"]
+name = "xapi_sleep"
+hook = "BootSleep"
+
+# UBaseGUIController::HasContent: is a skin, map or mutator installed. The
+# console asked its list of Xbox Live downloads (T:\$C\) about every
+# alternate character skin and the four Bonus Pack maps, all of which are on
+# the disc; the runtime answers instead, which unlocks the Bonus Pack
+# (runtime/src/hle/content.cpp).
+[functions."0x000cf810"]
+name = "gui_has_content"
+hle = "HasContent"
+
+# XAPI controller functions (XPP): opening and reading controllers go to the
+# runtime's SDL input (runtime/src/hle/xinput.cpp). XGetDevices and
+# XGetDeviceChanges stay original; the runtime keeps their record current.
+[functions."0x003959d6"]
+name = "XInputOpen"
+hle = "XInputOpen"
+
+[functions."0x00395a2c"]
+name = "XInputClose"
+hle = "XInputClose"
+
+[functions."0x00395a38"]
+name = "XInputGetState"
+hle = "XInputGetState"
+
+[functions."0x00395aab"]
+name = "XInputSetState"
+hle = "XInputSetState"
+
+# Known benign hits of the whole-program checks in report.json (R57).
+# Schema: one [[allow]] table per hit, with `check` (a check name from
+# report.json `checks`), `addr` (the address the check reports) and a
+# non-empty `reason`. `xrecomp lift` lists hits not allowlisted here and
+# allow entries that no longer hit; the gated real_full_lift test fails on
+# either.
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x002b35c5
+reason = """CRT libm internal entry (MSVC _CIxxx/xxx pair): its first jcc reads \
+the ZF returned by the flags_live_out helper 0x2b7d20 (called at 0x2b35ae, \
+then `call 0x2b35c5` at 0x2b35b3) or 0x2b7cdd (called at 0x2b35c0, then a \
+fall-through); no instruction in between writes a flag, so ctx->zf holds \
+the helper's result."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x002b3e55
+reason = """CRT libm internal entry, the same pattern as 0x2b35c5: reads the ZF \
+of 0x2b7d20 (0x2b3e3e, then `call 0x2b3e55` at 0x2b3e43) or 0x2b7cdd \
+(0x2b3e50, then a fall-through)."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x0031627a
+reason = """`push ebp; pushfd; ...; call ebp; ...; popfd; ...; ret`: saves and \
+restores the caller's EFLAGS around a callback (EH funclet invoker); the \
+saved status flags are only restored, never tested, and are dead in the \
+caller after the call."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x003259e7
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x003259ec
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x003259f1
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x003259f6
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x003259fb
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x00325a00
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x00325a05
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x00325a0a
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x00325a0f
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x00325a14
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x00325a19
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x00325a1e
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x00325a23
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x00325a28
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+[[allow]]
+check = "fallthrough_splits"
+addr = 0x00325a2d
+reason = """A target of the checksum jump table at 0x325a7c (extra_entries): the unrolled loop's 5-byte steps fall through into each other and are entered only through the table's indirect jump, so no direct branch names them."""
+
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x003259e7
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x003259ec
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x003259f1
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x003259f6
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x003259fb
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x00325a00
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x00325a05
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x00325a0a
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x00325a0f
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x00325a14
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x00325a19
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x00325a1e
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x00325a23
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x00325a28
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
+
+[[allow]]
+check = "entry_flag_livein"
+addr = 0x00325a2d
+reason = """A target of the checksum jump table at 0x325a7c: its `adc` reads the carry of the step before. Entered through the table, the carry is the one `and ebx,0Fh` at 0x3259cb clears just before the indirect jump at 0x3259d4; the lifted `and` stores ctx->cf, and uc2_jump_indirect passes ctx unchanged."""
