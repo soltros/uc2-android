@@ -34,7 +34,7 @@ public class LauncherActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("Unreal Championship 2");
+        title.setText("Unreal Championship 2 v1.0.0");
         title.setTextSize(24);
         root.addView(title);
 
