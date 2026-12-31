@@ -8,7 +8,7 @@
   "type": "recomp",
   "upstream": "https://github.com/linuxopt/uc2-linux",
   "license": "GPL-3.0",
-  "description": "Native Android recompilation of Unreal Championship 2: The Liandri Conflict for arm64 devices with Vulkan 1.3. Requires your own Xbox disc image and a controller.",
+  "description": "Native Android recompilation of Unreal Championship 2: The Liandri Conflict for arm64 devices with Vulkan 1.3. Graphics profiles, resolution/aspect controls, optional touch controller and Vulkan performance improvements included. Requires your own Xbox disc image and a controller.",
   "genres": [
     "action",
     "shooter"
