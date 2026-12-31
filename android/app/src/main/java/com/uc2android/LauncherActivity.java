@@ -3,14 +3,15 @@ package com.uc2android;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
-import android.view.Gravity;
-import android.view.ViewGroup;
+import android.util.TypedValue;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -20,14 +21,12 @@ import java.io.FileWriter;
 
 public class LauncherActivity extends Activity {
     private static final int PICK_TREE = 1;
-    private TextView status;
+    private TextView folderRow;
+    private TextView discRow;
+    private TextView gpuRow;
+    private TextView accessRow;
+    private Button playButton;
     private SharedPreferences prefs;
-    private void action(LinearLayout root, String title, Runnable run) {
-        Button button = new Button(this);
-        button.setText(title);
-        button.setOnClickListener(v -> run.run());
-        root.addView(button, new LinearLayout.LayoutParams(-1, -2));
-    }
 
     private void clearShaders() {
         File cache = new File(getCacheDir(), "uc2-native");
@@ -78,38 +77,66 @@ public class LauncherActivity extends Activity {
         prefs = getSharedPreferences("launcher", MODE_PRIVATE);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setGravity(Gravity.CENTER);
-        int pad = (int) (24 * getResources().getDisplayMetrics().density);
+        int pad = Ui.dp(this, 20);
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("Unreal Championship 2 v1.0.1");
-        title.setTextSize(24);
+        title.setText("Unreal Championship 2");
+        title.setTextColor(getColor(R.color.uc2_text));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
 
-        status = new TextView(this);
-        status.setTextSize(16);
-        status.setPadding(0, pad / 2, 0, pad);
-        root.addView(status);
+        String version = "";
+        try {
+            version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (PackageManager.NameNotFoundException ignored) {
+        }
+        if (!version.isEmpty()) {
+            TextView ver = new TextView(this);
+            ver.setText("v" + version);
+            ver.setTextColor(getColor(R.color.uc2_text_dim));
+            ver.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            ver.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 16));
+            root.addView(ver);
+        }
 
-        Button choose = new Button(this);
-        choose.setText("Choose game folder (with the Xbox .iso)");
+        LinearLayout statusCard = Ui.card(this);
+        folderRow = Ui.body(this, "");
+        discRow = Ui.body(this, "");
+        gpuRow = Ui.body(this, "");
+        accessRow = Ui.body(this, "");
+        statusCard.addView(folderRow);
+        statusCard.addView(discRow);
+        statusCard.addView(gpuRow);
+        statusCard.addView(accessRow);
+        root.addView(statusCard);
+
+        playButton = Ui.primaryButton(this, "Play");
+        playButton.setOnClickListener(v -> play());
+        ((LinearLayout.LayoutParams) playButton.getLayoutParams()).bottomMargin = Ui.dp(this, 14);
+        root.addView(playButton);
+
+        LinearLayout actions = Ui.card(this);
+        Button choose = Ui.rowButton(this, "Choose folder");
         choose.setOnClickListener(v -> chooseFolder());
-        root.addView(choose, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        Button play = new Button(this);
-        play.setText("Play");
-        play.setOnClickListener(v -> play());
-        root.addView(play, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        action(root, "Graphics and controls", () -> new Graphics(this).show());
-        action(root, "Export diagnostics", () -> startActivityForResult(
+        actions.addView(choose);
+        Button graphics = Ui.rowButton(this, "Graphics and controls");
+        graphics.setOnClickListener(v -> new Graphics(this).show());
+        actions.addView(graphics);
+        Button exportBtn = Ui.rowButton(this, "Export diagnostics");
+        exportBtn.setOnClickListener(v -> startActivityForResult(
                 new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
                     .putExtra(Intent.EXTRA_TITLE, "uc2-diagnostics.txt"), 2));
-        action(root, "Clear shader cache", () -> new android.app.AlertDialog.Builder(this)
+        actions.addView(exportBtn);
+        Button clearBtn = Ui.rowButton(this, "Clear shader cache");
+        clearBtn.setOnClickListener(v -> new android.app.AlertDialog.Builder(this)
                 .setMessage("Delete cached shaders? The next launch may take longer.")
                 .setPositiveButton("Clear", (d, which) -> clearShaders())
                 .setNegativeButton("Cancel", null).show());
+        actions.addView(clearBtn);
+        root.addView(actions);
+
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.setFillViewport(true);
         scroll.addView(root);
@@ -126,17 +153,31 @@ public class LauncherActivity extends Activity {
     private void refresh() {
         String folder = prefs.getString("folder", null);
         String iso = prefs.getString("iso", null);
-        if (folder == null) {
-            status.setText("No folder chosen. Tap Choose game folder and pick the folder containing the game's .iso file.");
-        } else if (iso == null) {
-            status.setText("Folder: " + folder + "\nNo .iso found there. Put the Xbox disc image in that folder.");
-        } else {
-            status.setText("Folder: " + folder + "\nISO: " + iso);
-        }
-        if (prefs.contains("gpu")) status.append("\n" + prefs.getString("gpu", ""));
         boolean all = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
-        if (!all)
-            status.append("\nAll-files access is not granted: tap Choose game folder and allow it.");
+        if (folder != null) {
+            folderRow.setText("✓ Game folder: " + new File(folder).getName());
+            folderRow.setTextColor(getColor(R.color.uc2_ok));
+        } else {
+            folderRow.setText("✗ Game folder: not chosen");
+            folderRow.setTextColor(getColor(R.color.uc2_warn));
+        }
+        if (iso != null) {
+            discRow.setText("✓ Disc image: " + new File(iso).getName());
+            discRow.setTextColor(getColor(R.color.uc2_ok));
+        } else {
+            discRow.setText("✗ Disc image: not found");
+            discRow.setTextColor(getColor(R.color.uc2_warn));
+        }
+        gpuRow.setText("Graphics API: " + (prefs.contains("gpu") ? prefs.getString("gpu", "") : "—"));
+        gpuRow.setTextColor(getColor(R.color.uc2_text_dim));
+        if (all) {
+            accessRow.setText("✓ All-files access granted");
+            accessRow.setTextColor(getColor(R.color.uc2_ok));
+        } else {
+            accessRow.setText("⚠ All-files access needed (grants file access)");
+            accessRow.setTextColor(getColor(R.color.uc2_warn));
+        }
+        playButton.setEnabled(folder != null && iso != null && all);
     }
 
     private void chooseFolder() {
@@ -164,7 +205,8 @@ public class LauncherActivity extends Activity {
         if (req != PICK_TREE || res != RESULT_OK || data == null || data.getData() == null) return;
         String path = treeToPath(data.getData());
         if (path == null) {
-            status.setText("Could not resolve the chosen folder to a filesystem path.");
+            folderRow.setText("⚠ Could not resolve the chosen folder to a filesystem path.");
+            folderRow.setTextColor(getColor(R.color.uc2_warn));
             return;
         }
         File dir = new File(path);
