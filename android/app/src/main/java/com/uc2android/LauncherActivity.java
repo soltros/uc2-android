@@ -122,7 +122,7 @@ public class LauncherActivity extends Activity {
         choose.setOnClickListener(v -> chooseFolder());
         actions.addView(choose);
         Button graphics = Ui.rowButton(this, "Graphics and controls");
-        graphics.setOnClickListener(v -> new Graphics(this).show());
+        graphics.setOnClickListener(v -> startActivity(new Intent(LauncherActivity.this, GraphicsActivity.class)));
         actions.addView(graphics);
         Button exportBtn = Ui.rowButton(this, "Export diagnostics");
         exportBtn.setOnClickListener(v -> startActivityForResult(

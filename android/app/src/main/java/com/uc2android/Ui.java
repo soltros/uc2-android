@@ -36,6 +36,7 @@ public final class Ui {
     public static Button primaryButton(Context c, String label) {
         Button b = new Button(c);
         b.setText(label);
+        b.setAllCaps(false);
         b.setBackgroundResource(R.drawable.btn_primary);
         b.setTextColor(new ColorStateList(new int[][]{
                 {-android.R.attr.state_enabled}, {}}, new int[]{
@@ -72,6 +73,7 @@ public final class Ui {
     private static Button rowBase(Context c, String label, int background) {
         Button b = new Button(c);
         b.setText(label);
+        b.setAllCaps(false);
         b.setBackgroundResource(background);
         b.setTextColor(new ColorStateList(new int[][]{
                 {-android.R.attr.state_enabled}, {}}, new int[]{

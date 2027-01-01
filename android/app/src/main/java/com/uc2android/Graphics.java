@@ -54,19 +54,12 @@ final class Graphics {
     }
 
     private void section(String name) {
-        TextView title = new TextView(owner);
-        title.setText(name);
-        title.setTextSize(19);
-        title.setTextColor(0xff83dbff);
-        title.setPadding(8, 32, 8, 12);
-        panel.addView(title);
+        panel.addView(Ui.sectionLabel(owner, name));
     }
 
     private void setting(String key, String label, String initial, String... values) {
         String id = "UC2_" + key;
-        Button b = new Button(owner);
-        b.setAllCaps(false);
-        b.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
+        Button b = Ui.rowButton(owner, "");
         panel.addView(b);
         labels.put(id, label);
         buttons.put(id, b);
@@ -106,13 +99,18 @@ final class Graphics {
         setting(key, label, value ? "1" : "0", "0", "1");
     }
 
-    void show() {
+    void refreshPanel() {
+        refresh();
+    }
+
+    public android.view.View build() {
         buttons.clear();
         labels.clear();
         ScrollView scroll = new ScrollView(owner);
         panel = new LinearLayout(owner);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(24, 0, 24, 24);
+        int side = Ui.dp(owner, 16);
+        panel.setPadding(side, 0, side, Ui.dp(owner, 24));
         scroll.addView(panel);
         section("Picture");
         setting("PRESET", "Preset", "Custom", PRESETS);
@@ -150,8 +148,6 @@ final class Graphics {
         toggle("SWAP","Swap controller A and B",false);
         setting("DEADZONE","Controller dead zone (%)","15","0","5","10","15","20","25","30","35","40");
         refresh();
-        new AlertDialog.Builder(owner).setTitle("Settings · next launch").setView(scroll)
-            .setPositiveButton("Done", null)
-            .setNeutralButton("Reset", (d, i) -> prefs.edit().clear().apply()).show();
+        return scroll;
     }
 }
