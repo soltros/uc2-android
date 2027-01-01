@@ -1,4 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#0B2F34</color>
+    <color name="uc2_card">#14262B</color>
+    <color name="uc2_card_stroke">#2A4A52</color>
+    <color name="uc2_primary">#2FA8A0</color>
+    <color name="uc2_primary_pressed">#258379</color>
+    <color name="uc2_btn_bg">#1B343B</color>
+    <color name="uc2_btn_stroke">#33565F</color>
+    <color name="uc2_text">#E8F4F2</color>
+    <color name="uc2_text_dim">#9DB8B4</color>
+    <color name="uc2_ok">#7BD88F</color>
+    <color name="uc2_warn">#FFC46B</color>
 </resources>
