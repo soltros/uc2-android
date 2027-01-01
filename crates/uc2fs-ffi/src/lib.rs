@@ -265,6 +265,22 @@ pub unsafe extern "C" fn uc2fs_list(d: *mut Uc2Disc, dir: *const c_char, cb: Opt
     })
 }
 
+#[cfg(any(target_os = "android", test))]
+fn verify_android_xbe(bytes: &[u8]) -> Result<(), String> {
+    use sha1::{Digest, Sha1};
+    const EXPECTED: &str = "1f6e3417b6a912b5d3503593fd54d9b7a92c4bd0";
+    let actual = format!("{:x}", Sha1::digest(bytes));
+    if actual != EXPECTED {
+        return Err(format!("Unsupported default.xbe: expected {EXPECTED}, got {actual}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_unrelated_android_disc() {
+    assert!(verify_android_xbe(b"wrong revision").unwrap_err().contains("Unsupported default.xbe"));
+}
+
 /// # Safety
 /// As `uc2fs_open`.
 #[unsafe(no_mangle)]
@@ -281,6 +297,11 @@ pub unsafe extern "C" fn uc2xbe_load(d: *mut Uc2Disc, err: *mut c_char, errlen: 
                 return std::ptr::null_mut();
             }
         };
+        #[cfg(target_os = "android")]
+        if let Err(message) = verify_android_xbe(&bytes) {
+            unsafe { set_err(err, errlen, &message) };
+            return std::ptr::null_mut();
+        }
         match xbe::Xbe::parse(bytes) {
             Ok(x) => Box::into_raw(Box::new(Uc2Xbe { xbe: x })),
             Err(e) => {

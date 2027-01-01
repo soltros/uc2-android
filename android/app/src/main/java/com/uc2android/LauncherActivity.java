@@ -25,7 +25,9 @@ public class LauncherActivity extends Activity {
     private TextView discRow;
     private TextView gpuRow;
     private TextView accessRow;
-    private Button playButton;
+    private Button playButton, safeButton, choose, exportButton;
+    private boolean busy, isResumedForLaunch;
+    private final java.util.concurrent.ExecutorService io = java.util.concurrent.Executors.newSingleThreadExecutor();
     private SharedPreferences prefs;
 
     private void clearShaders() {
@@ -49,10 +51,12 @@ public class LauncherActivity extends Activity {
         new Thread(() -> {
             String result;
             try (java.io.OutputStream out = getContentResolver().openOutputStream(uri)) {
-                String header = Build.MODEL + "  Android " + Build.VERSION.RELEASE + "\n" +
-                        prefs.getString("gpu", "GPU unknown") + "\n";
+                String header = "UC2 " + getPackageManager().getPackageInfo(getPackageName(), 0).versionName
+                        + "  page size " + android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE)
+                        + "\n" + Build.MODEL + "  Android " + Build.VERSION.RELEASE + "\n" +
+                        prefs.getString("gpu", "GPU unknown") + "\n" + prefs.getString("lastExit", "") + "\n";
                 out.write(header.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                for (String name : new String[]{"launch.log", "uc2.log"}) {
+                for (String name : new String[]{"launch.log", "uc2.log", "uc2.log.previous"}) {
                     File log = new File(folder, "uc2-data/" + name);
                     if (folder == null || !log.isFile()) continue;
                     out.write(("\n--- " + name + " ---\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -113,22 +117,28 @@ public class LauncherActivity extends Activity {
         root.addView(statusCard);
 
         playButton = Ui.primaryButton(this, "Play");
-        playButton.setOnClickListener(v -> play());
+        playButton.setOnClickListener(v -> play(false));
         ((LinearLayout.LayoutParams) playButton.getLayoutParams()).bottomMargin = Ui.dp(this, 14);
         root.addView(playButton);
 
         LinearLayout actions = Ui.card(this);
-        Button choose = Ui.rowButton(this, "Choose folder");
+        safeButton = Ui.rowButton(this, "Play in safe mode");
+        safeButton.setOnClickListener(v -> play(true));
+        actions.addView(safeButton);
+        choose = Ui.rowButton(this, "Choose folder");
         choose.setOnClickListener(v -> chooseFolder());
         actions.addView(choose);
         Button graphics = Ui.rowButton(this, "Graphics and controls");
         graphics.setOnClickListener(v -> startActivity(new Intent(LauncherActivity.this, GraphicsActivity.class)));
         actions.addView(graphics);
-        Button exportBtn = Ui.rowButton(this, "Export diagnostics");
-        exportBtn.setOnClickListener(v -> startActivityForResult(
+        exportButton = Ui.rowButton(this, "Export diagnostics");
+        exportButton.setOnClickListener(v -> startActivityForResult(
                 new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
                     .putExtra(Intent.EXTRA_TITLE, "uc2-diagnostics.txt"), 2));
-        actions.addView(exportBtn);
+        actions.addView(exportButton);
+        Button report = Ui.rowButton(this, "Report a bug");
+        report.setOnClickListener(v -> reportBug());
+        actions.addView(report);
         Button clearBtn = Ui.rowButton(this, "Clear shader cache");
         clearBtn.setOnClickListener(v -> new android.app.AlertDialog.Builder(this)
                 .setMessage("Delete cached shaders? The next launch may take longer.")
@@ -147,21 +157,30 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        isResumedForLaunch = true;
+        checkExit();
         refresh();
+    }
+
+    @Override protected void onPause() {
+        isResumedForLaunch = false;
+        super.onPause();
     }
 
     private void refresh() {
         String folder = prefs.getString("folder", null);
         String iso = prefs.getString("iso", null);
         boolean all = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
-        if (folder != null) {
+        boolean valid = all && folder != null && new File(folder).isDirectory();
+        if (valid) {
             folderRow.setText("✓ Game folder: " + new File(folder).getName());
             folderRow.setTextColor(getColor(R.color.uc2_ok));
         } else {
             folderRow.setText("✗ Game folder: not chosen");
             folderRow.setTextColor(getColor(R.color.uc2_warn));
         }
-        if (iso != null) {
+        valid = valid && iso != null && DiscFiles.readable(new File(iso));
+        if (valid) {
             discRow.setText("✓ Disc image: " + new File(iso).getName());
             discRow.setTextColor(getColor(R.color.uc2_ok));
         } else {
@@ -177,7 +196,10 @@ public class LauncherActivity extends Activity {
             accessRow.setText("⚠ All-files access needed (grants file access)");
             accessRow.setTextColor(getColor(R.color.uc2_warn));
         }
-        playButton.setEnabled(folder != null && iso != null && all);
+        playButton.setEnabled(valid && !busy);
+        safeButton.setEnabled(valid && !busy);
+        choose.setEnabled(!busy);
+        choose.setText(busy ? "Checking files…" : "Choose folder");
     }
 
     private void chooseFolder() {
@@ -187,12 +209,18 @@ public class LauncherActivity extends Activity {
                         Uri.parse("package:" + getPackageName()));
                 startActivity(i);
             } catch (Exception e) {
-                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                try { startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)); }
+                catch (android.content.ActivityNotFoundException missing) {
+                    problem("Open Android settings and allow all-files access for UC2.");
+                }
             }
             return;
         }
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-        startActivityForResult(i, PICK_TREE);
+        try { startActivityForResult(i, PICK_TREE); }
+        catch (android.content.ActivityNotFoundException missing) {
+            problem("Enable the system Files app to choose a game folder.");
+        }
     }
 
     @Override
@@ -203,67 +231,190 @@ public class LauncherActivity extends Activity {
             return;
         }
         if (req != PICK_TREE || res != RESULT_OK || data == null || data.getData() == null) return;
-        String path = treeToPath(data.getData());
-        if (path == null) {
-            folderRow.setText("⚠ Could not resolve the chosen folder to a filesystem path.");
-            folderRow.setTextColor(getColor(R.color.uc2_warn));
-            return;
+        Uri tree = data.getData();
+        work(() -> {
+            File dir = treeFolder(tree);
+            java.util.List<File> images = DiscFiles.scan(dir, 2);
+            return () -> showImages(dir, images);
+        });
+    }
+
+    private File treeFolder(Uri tree) throws java.io.IOException {
+        if (!"com.android.externalstorage.documents".equals(tree.getAuthority()))
+            throw new java.io.IOException("Choose a folder on internal storage or an SD card.");
+        String[] parts = DocumentsContract.getTreeDocumentId(tree).split(":", 2);
+        if (parts.length == 2) {
+            android.os.storage.StorageManager storage = getSystemService(android.os.storage.StorageManager.class);
+            for (android.os.storage.StorageVolume volume : storage.getStorageVolumes()) {
+                String id = volume.isPrimary() ? "primary" : volume.getUuid();
+                File base = volume.getDirectory();
+                if (base != null && parts[0].equalsIgnoreCase(id))
+                    return DiscFiles.resolve(base, parts[1]);
+            }
         }
-        File dir = new File(path);
-        File iso = findIso(dir, 2);
-        prefs.edit().putString("folder", path).putString("iso", iso != null ? iso.getAbsolutePath() : null).apply();
+        throw new java.io.IOException("Storage volume unavailable. Reconnect it and choose again.");
+    }
+
+    private void select(File dir, File iso) {
+        prefs.edit().putString("folder", dir.getPath()).putString("iso", iso.getPath()).apply();
         refresh();
     }
 
-    private static String treeToPath(Uri tree) {
-        try {
-            String id = DocumentsContract.getTreeDocumentId(tree);
-            int c = id.indexOf(':');
-            String vol = c >= 0 ? id.substring(0, c) : id;
-            String rel = c >= 0 ? id.substring(c + 1) : "";
-            String base;
-            if (vol.equalsIgnoreCase("primary"))
-                base = Environment.getExternalStorageDirectory().getAbsolutePath();
-            else
-                base = "/storage/" + vol;
-            while (rel.startsWith("/")) rel = rel.substring(1);
-            return rel.isEmpty() ? base : base + "/" + rel;
-        } catch (Exception e) {
-            return null;
+    private void showImages(File dir, java.util.List<File> images) {
+        if (images.isEmpty()) {
+            problem("No readable, non-empty ISO found. Choose the folder containing your disc.");
+        } else if (images.size() == 1) {
+            select(dir, images.get(0));
+        } else {
+            String[] names = new String[images.size()];
+            for (int n = 0; n < names.length; ++n)
+                names[n] = images.get(n).getPath().substring(dir.getPath().length() + 1);
+            new android.app.AlertDialog.Builder(this).setTitle("Choose the UC2 disc")
+                .setItems(names, (dialog, n) -> select(dir, images.get(n)))
+                .setNegativeButton("Cancel", null).show();
         }
     }
 
-    private static File findIso(File dir, int depth) {
-        if (dir == null || !dir.isDirectory()) return null;
-        File[] files = dir.listFiles();
-        if (files == null) return null;
-        for (File f : files)
-            if (f.isFile() && f.getName().toLowerCase().endsWith(".iso")) return f;
-        if (depth > 0)
-            for (File f : files)
-                if (f.isDirectory()) {
-                    File r = findIso(f, depth - 1);
-                    if (r != null) return r;
-                }
-        return null;
+    private void problem(String message) {
+        new android.app.AlertDialog.Builder(this).setTitle("UC2 launcher")
+            .setMessage(message).setPositiveButton("OK", null).show();
     }
 
-    private void play() {
+    private void reportBug() {
+        if (busy) return;
+        String folder = prefs.getString("folder", null);
+        String graphics = prefs.getString("launchGraphics", null);
+        String settings = graphics != null ? graphics : BugReport.settings(
+                getSharedPreferences("graphics-" + Build.MODEL, MODE_PRIVATE).getAll());
+        work(() -> {
+            String version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            String hardware = Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE
+                    + " (API " + Build.VERSION.SDK_INT + "), page size "
+                    + android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE) + " bytes";
+            String events = folder == null ? "Unavailable"
+                    : BugReport.events(new File(folder, "uc2-data/uc2.log"));
+            String draft = BugReport.draft(version, hardware, prefs.getString("gpu", "Unknown"),
+                    settings, prefs.getString("reportExit", "Unknown"), events);
+            return () -> previewReport(draft);
+        });
+    }
+
+    private void previewReport(String draft) {
+        android.widget.EditText body = new android.widget.EditText(this);
+        body.setText(draft);
+        body.setMinLines(3);
+        body.setMaxLines(10);
+        body.setGravity(android.view.Gravity.TOP);
+        body.setSelection(draft.indexOf('\n') + 1);
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+            .setTitle("Review bug report")
+            .setMessage("Add steps and remove private details. Open GitHub sends this draft in the URL. "
+                    + "It may appear in browser history. Submitting on GitHub makes it public.")
+            .setView(body).setPositiveButton("Open GitHub", null)
+            .setNegativeButton("Cancel", null).show();
+        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            Uri url = Uri.parse(BugReport.NEW_ISSUE).buildUpon()
+                    .appendQueryParameter("title", "[Android] " + Build.MODEL + " – ")
+                    .appendQueryParameter("body", body.getText().toString()).build();
+            if (url.toString().length() > 7500) {
+                body.setError("Shorten the draft and add more details on GitHub.");
+                return;
+            }
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, url));
+                dialog.dismiss();
+            } catch (android.content.ActivityNotFoundException missing) {
+                body.setError("No browser available. Copy your text to " + BugReport.NEW_ISSUE);
+            }
+        });
+    }
+
+    private void reportFailure(String reason) {
+        new android.app.AlertDialog.Builder(this).setTitle("Game stopped")
+            .setMessage(reason + "\n\nReview a GitHub report or export logs locally. Exported files may contain private paths.")
+            .setPositiveButton("Report a bug", (dialog, n) -> reportBug())
+            .setNeutralButton("Export", (dialog, n) -> exportButton.performClick())
+            .setNegativeButton("Close", null).show();
+    }
+
+    private void checkExit() {
+        String failure = prefs.getString("failure", null);
+        long started = prefs.getLong("started", 0);
+        if (failure != null) {
+            prefs.edit().remove("failure").remove("started").putString("lastExit", failure).apply();
+            reportFailure(failure);
+        } else if (started > 0 && prefs.getInt("pid", 0) != android.os.Process.myPid()) {
+            prefs.edit().remove("started").apply();
+            int pid = prefs.getInt("pid", 0);
+            io.execute(() -> {
+                android.app.ActivityManager am = getSystemService(android.app.ActivityManager.class);
+                for (android.app.ApplicationExitInfo exit : am.getHistoricalProcessExitReasons(null, pid, 1)) {
+                    if (exit.getTimestamp() < started) return;
+                    int reason = exit.getReason();
+                    if (reason == android.app.ApplicationExitInfo.REASON_CRASH
+                            || reason == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE
+                            || reason == android.app.ApplicationExitInfo.REASON_ANR
+                            || reason == android.app.ApplicationExitInfo.REASON_LOW_MEMORY
+                            || reason == android.app.ApplicationExitInfo.REASON_SIGNALED
+                            || (reason == android.app.ApplicationExitInfo.REASON_EXIT_SELF && exit.getStatus() != 0)) {
+                        String msg = "Previous game ended unexpectedly. Android reason " + reason
+                                + ", status " + exit.getStatus() + ". " + exit.getDescription();
+                        prefs.edit().putString("lastExit", msg)
+                                .putString("reportExit", "Android exit reason " + reason + ", status " + exit.getStatus()).apply();
+                        runOnUiThread(() -> { if (alive()) reportFailure(msg); });
+                    }
+                }
+            });
+        }
+    }
+
+    private boolean alive() { return !isFinishing() && !isDestroyed(); }
+
+    private void work(java.util.concurrent.Callable<Runnable> task) {
+        busy = true;
+        refresh();
+        io.execute(() -> {
+            Runnable result;
+            try { result = task.call(); }
+            catch (Exception e) { result = () -> problem("Storage check failed. " + e.getMessage()); }
+            Runnable finish = result;
+            runOnUiThread(() -> {
+                if (!alive()) return;
+                busy = false;
+                refresh();
+                finish.run();
+            });
+        });
+    }
+
+    @Override protected void onDestroy() {
+        io.shutdownNow();
+        super.onDestroy();
+    }
+
+    private void play(boolean safe) {
         String folder = prefs.getString("folder", null);
         String iso = prefs.getString("iso", null);
-        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+        if (!Environment.isExternalStorageManager() || folder == null || iso == null) {
             refresh();
             return;
         }
-        if (folder == null || iso == null) {
-            refresh();
+        if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, 0x00403000)) {
+            problem("This device must report Vulkan 1.3 or newer to run UC2.");
             return;
         }
-        appendLaunchLog(folder, "Launcher: starting game iso=" + iso + " dataDir=" + folder + "/uc2-data");
-        Intent i = new Intent(this, GameActivity.class);
-        i.putExtra("iso", iso);
-        i.putExtra("data_dir", folder + "/uc2-data");
-        startActivity(i);
+        work(() -> {
+            DiscFiles.prepare(new File(folder), new File(iso));
+            appendLaunchLog(folder, "Launcher: starting game iso=" + iso + " safe=" + safe);
+            return () -> {
+                if (!isResumedForLaunch) return;
+                Intent i = new Intent(this, GameActivity.class);
+                i.putExtra("iso", iso);
+                i.putExtra("data_dir", folder + "/uc2-data");
+                i.putExtra("safe", safe);
+                startActivity(i);
+            };
+        });
     }
 
     private static void appendLaunchLog(String folder, String line) {

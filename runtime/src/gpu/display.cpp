@@ -135,7 +135,11 @@ int64_t now_ns() {
 }
 
 bool fail(const char *what) {
+#ifdef __ANDROID__
+  log("display: startup failed: %s", what);
+#else
   log("display: %s; running headless", what);
+#endif
   return false;
 }
 

@@ -111,10 +111,10 @@ public class GameActivity extends SDLActivity {
         log("onCreate sdk=" + Build.VERSION.SDK_INT + " iso=" + iso + " dataDir=" + dataDir);
         try {
             graphics = new Graphics(this);
-            try { graphics.apply(); }
+            try { graphics.apply(i.getBooleanExtra("safe", false)); }
             catch (android.system.ErrnoException e) { logStack("settings", e); }
             super.onCreate(b);
-            installHud();
+            if (!mBrokenLibraries) installHud();
             log("onCreate super returned");
         } catch (Throwable t) {
             logStack("onCreate threw", t);
@@ -145,6 +145,12 @@ public class GameActivity extends SDLActivity {
 
     @Override
     protected void main() {
+        android.content.SharedPreferences prefs = getSharedPreferences("launcher", MODE_PRIVATE);
+        String settings = BugReport.settings(getSharedPreferences("graphics-" + Build.MODEL, MODE_PRIVATE).getAll());
+        if (getIntent().getBooleanExtra("safe", false)) settings = "Safe mode over saved settings: " + settings;
+        prefs.edit().putString("launchGraphics", settings).putString("reportExit", "No failure recorded")
+                .putLong("started", System.currentTimeMillis())
+                .putInt("pid", android.os.Process.myPid()).remove("failure").commit();
         log("main: start");
         try {
             String library = getMainSharedObject();
@@ -153,8 +159,21 @@ public class GameActivity extends SDLActivity {
             log("main: nativeRunMain library=" + library + " function=" + function);
             int r = SDLActivity.nativeRunMain(library, function, arguments);
             log("main: nativeRunMain returned " + r);
+            String error = switch (r) {
+                case 0 -> null;
+                case 2 -> "Could not open the game, disc or log. Check storage access and export diagnostics.";
+                case 3 -> "Missing, unreadable or unsupported default.xbe. Use the USA/Europe UC2 release listed in the README.";
+                case 4 -> "Cannot read the Xbox disc. Check that the ISO is complete and uncompressed.";
+                case 76 -> "Could not start SDL or Vulkan. Check Vulkan 1.3 support and export diagnostics.";
+                case 74 -> "Could not initialize guest memory or threads.";
+                default -> "Game exited with code " + r + ".";
+            };
+            prefs.edit().remove("started").putString("failure", error)
+                    .putString("reportExit", "Code " + r + (error == null ? "" : " — " + error)).apply();
         } catch (Throwable t) {
             logStack("main threw", t);
+            prefs.edit().remove("started").putString("failure", "Game startup failed. " + t)
+                    .putString("reportExit", "Startup exception: " + t.getClass().getSimpleName()).apply();
         }
     }
 

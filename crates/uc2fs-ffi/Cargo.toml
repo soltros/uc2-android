@@ -14,6 +14,7 @@ crate-type = ["staticlib", "rlib"]
 test-builders = ["xdvdfs/testimg", "xbe/testxbe"]
 
 [dependencies]
+sha1 = "0.10"
 xdvdfs = { path = "../xdvdfs" }
 xbe = { path = "../xbe" }
 

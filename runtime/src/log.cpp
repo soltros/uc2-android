@@ -34,6 +34,12 @@ bool log_open(const std::string &path, std::string &err) {
     err = "cannot create " + p.parent_path().string() + ": " + ec.message();
     return false;
   }
+#ifdef __ANDROID__
+  if (std::rename(path.c_str(), (path + ".previous").c_str()) != 0 && errno != ENOENT) {
+    err = "cannot preserve previous log: " + std::string(std::strerror(errno));
+    return false;
+  }
+#endif
   std::FILE *f = std::fopen(path.c_str(), "w");
   if (!f) {
     err = "cannot open log " + path + ": " + std::strerror(errno);

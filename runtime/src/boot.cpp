@@ -301,16 +301,25 @@ int run(const Options &o) {
   static mem::PhysAlloc phys;
   static mem::VirtAlloc virt(phys);
 
-  char err[512];
+  char err[512]{};
   Uc2Disc *disc = uc2fs_open(o.iso.c_str(), err, sizeof err);
   if (!disc) {
     std::fprintf(stderr, "uc2-run: cannot open the disc %s: %s\n", o.iso.c_str(), err);
+#ifdef __ANDROID__
+    return 4;
+#else
     return 2;
+#endif
   }
   Uc2Xbe *xbe = uc2xbe_load(disc, err, sizeof err);
   if (!xbe) {
     std::fprintf(stderr, "uc2-run: cannot read default.xbe: %s\n", err);
+    uc2fs_close(disc);
+#ifdef __ANDROID__
+    return 3;
+#else
     return 2;
+#endif
   }
   Uc2XbeInfo info{};
   uc2xbe_info(xbe, &info);
@@ -318,6 +327,8 @@ int run(const Options &o) {
   GameLib game;
   std::string gerr;
   if (!game_open(o.game, game, gerr)) {
+    uc2xbe_free(xbe);
+    uc2fs_close(disc);
     std::fprintf(stderr, "uc2-run: %s\n", gerr.c_str());
     return 2;
   }
@@ -357,7 +368,12 @@ int run(const Options &o) {
   p.tls_template = has_tls ? &tls : nullptr;
   p.start_routine = info.entry;
   p.start_context = 0;
-  display::init("Unreal Championship 2", 1280, 960);
+  const bool visible = display::init("Unreal Championship 2", 1280, 960);
+#ifdef __ANDROID__
+  if (!visible) return 76;
+#else
+  (void)visible;  // Desktop also supports headless tests.
+#endif
   start_dump_timer();
   GuestThread *main_thread = thread::create(p);
   if (!main_thread) {

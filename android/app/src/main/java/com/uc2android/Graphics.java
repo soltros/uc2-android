@@ -34,14 +34,27 @@ final class Graphics {
         prefs = owner.getSharedPreferences("graphics-" + Build.MODEL, Activity.MODE_PRIVATE);
     }
 
-    void apply() throws android.system.ErrnoException {
+    void apply(boolean safe) throws android.system.ErrnoException {
         Os.setenv("XDG_CACHE_HOME", owner.getCacheDir().getAbsolutePath(), true);
         Os.setenv("LLVM_PROFILE_FILE", new java.io.File(owner.getFilesDir(), "uc2-%m.profraw").getPath(), true);
+        // Clear temporary overrides when SDL starts again in the same process.
+        for (String key : new String[]{"RES_SCALE","UPSCALER","AA","AF","BLOOM","SSAO",
+                "DYNAMIC","OVERLAP","SHADER_CACHE","PACKS","FPS_LIMIT","VSYNC"})
+            Os.unsetenv("UC2_" + key);
         for (Map.Entry<String, ?> e : prefs.getAll().entrySet()) {
             if (e.getKey().startsWith("UC2_"))
                 Os.setenv(e.getKey(), e.getValue().toString(), true);
         }
-        if (enabled("BATTERY", false)) {
+        if (safe) {
+            for (String key : new String[]{"BLOOM","SSAO","DYNAMIC","OVERLAP","SHADER_CACHE","PACKS"})
+                Os.setenv("UC2_" + key, "0", true);
+            Os.setenv("UC2_RES_SCALE", "1", true);
+            Os.setenv("UC2_AF", "1", true);
+            Os.setenv("UC2_AA", "off", true);
+            Os.setenv("UC2_UPSCALER", "bilinear", true);
+            Os.setenv("UC2_VSYNC", "on", true);
+            Os.setenv("UC2_FPS_LIMIT", "30", true);
+        } else if (enabled("BATTERY", false)) {
             Os.setenv("UC2_FPS_LIMIT", "30", true);
             Os.setenv("UC2_DYNAMIC", "1", true);
             Os.setenv("UC2_BLOOM", "0", true);

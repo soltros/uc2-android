@@ -6,6 +6,16 @@
 set -euo pipefail
 
 [ $# -ge 1 ] || { echo "usage: $0 ISO [OUTDIR]" >&2; exit 2; }
+build_type="${UC2_BUILD_TYPE:-debug}"
+case "$build_type" in
+  debug) ;;
+  release)
+    for key in UC2_KEYSTORE UC2_KEYSTORE_PASS UC2_KEY_ALIAS UC2_KEY_PASS; do
+      [[ -n "${!key:-}" ]] || { echo "Release signing requires $key" >&2; exit 2; }
+    done
+    ;;
+  *) echo "Expected UC2_BUILD_TYPE=debug or release" >&2; exit 2 ;;
+esac
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 iso="$(realpath -- "$1")"
 [ -e "$iso" ] || { echo "$0: no such disc image: $1" >&2; exit 2; }
@@ -82,16 +92,13 @@ mkdir -p "$libs"
 cp -f "$out/libuc2_game.so" "$libs/libuc2_game.so"
 cp -f "$rt/libuc2rt.so" "$libs/libuc2rt.so"
 "$strip" --strip-unneeded "$libs/libuc2rt.so"
-if [ ! -f "$libs/libSDL3.so" ]; then
-  prefix="${UC2_ANDROID_PREFIX:-$prefix_default}"
-  cp -f "$prefix/lib/libSDL3.so" "$libs/libSDL3.so"
-  "$strip" --strip-unneeded "$libs/libSDL3.so"
-fi
+prefix="${UC2_ANDROID_PREFIX:-$prefix_default}"
+cp -f "$prefix/lib/libSDL3.so" "$libs/libSDL3.so"
+"$strip" --strip-unneeded "$libs/libSDL3.so"
 cp -f "$rt/libmain.so" "$libs/libmain.so"
 "$strip" --strip-unneeded "$libs/libmain.so"
 
 gradle="${GRADLE:-$HOME/tools/gradle-8.7/bin/gradle}"
-build_type="${UC2_BUILD_TYPE:-debug}"
 "$gradle" -p "$root/android" "assemble${build_type^}" --no-daemon -q
 apk="$root/android/app/build/outputs/apk/$build_type/app-$build_type.apk"
 cp -f "$apk" "$out/uc2-android.apk"

@@ -20,10 +20,36 @@ You need your own copy of the Xbox disc image.
 1. Copy the Xbox `.iso` to your device.
 2. Install the APK from [Releases](../../releases/latest).
 3. Open **Unreal Championship 2**, grant all-files access, choose the folder
-   containing the `.iso`, then press **Play**.
+   containing the `.iso` on internal storage or an SD card, then press **Play**.
+   If the launcher finds multiple images, select the UC2 disc from the list.
+   It checks the selected folder and two levels of subfolders.
 
-Saves and runtime files are kept in `uc2-data` next to the folder you selected.
+Saves and runtime files are kept in `uc2-data` inside the folder you selected.
+The Android runtime checks the SHA-1 of `default.xbe` against the supported
+revision before loading game code. This does not verify every file on the disc.
 The first launch takes a little longer while caches are created.
+
+## If the game does not start
+
+- If Play is disabled, reconnect the storage, confirm all-files access and
+  choose the folder again. Cloud folders are unsupported.
+- **Play in safe mode** requests 1×, bilinear filtering and 30 FPS. It disables
+  anti-aliasing, bloom, SSAO, dynamic resolution, overlap, texture packs and
+  shader caching without changing your saved profile.
+- After a crash, reopen the launcher and choose **Export diagnostics**.
+  Android may also supply an exit reason. Include your phone model and the last
+  screen you saw when reporting an issue. Review local paths before sharing.
+  The export includes the launcher log, current runtime log and one previous
+  runtime log when available.
+
+## Report a bug
+
+Select **Report a bug** from the launcher or the game error dialog. Add what
+happened and how to reproduce it. The editable draft includes device and graphics
+details, the last recorded status and a summary of recognized runtime events.
+Raw logs stay on the device. **Open GitHub** sends the draft in a URL that may
+be saved in browser history. Review it before opening GitHub and submitting
+a public issue. You can also [file a report manually](https://github.com/soltros/uc2-android/issues/new?template=android_bug.md).
 
 ## Controls
 
@@ -74,7 +100,7 @@ The initial Custom profile keeps the previous Android graphics defaults.
 ## Building
 
 You need Linux, a JDK, Android SDK with NDK r27+, CMake, Ninja, Gradle 8.7,
-and Rust with the `aarch64-linux-android` target. Build SDL3, shaderc and the
+and Rust with the `aarch64-linux-android` target. Build SDL3 (3.4.22 for the bundled Java bindings), shaderc and the
 runtime for `arm64-v8a`, then run:
 
 ```bash
@@ -85,6 +111,21 @@ Set `UC2_ANDROID_RT_BUILD` to the configured Android CMake build directory.
 The script rebuilds the native targets when CMakeCache.txt exists and checks
 the JNI symbols before lifting the ISO. The default APK path is
 `build/android/<disc-name>/uc2-android.apk`.
+
+Set `UC2_ANDROID_PREFIX` to the dependency prefix containing `lib/libSDL3.so`.
+The script refreshes SDL on every build. Debug is the default. For a release,
+set `UC2_BUILD_TYPE=release` and supply `UC2_KEYSTORE` (absolute path),
+`UC2_KEYSTORE_PASS`, `UC2_KEY_ALIAS` and `UC2_KEY_PASS` in the environment.
+Use the same signing key as the installed APK to allow upgrades.
+
+Run the launcher storage regression tests from the repository root with a JDK:
+
+```bash
+classes=$(mktemp -d)
+javac -d "$classes" android/app/src/main/java/com/uc2android/DiscFiles.java android/app/src/main/java/com/uc2android/BugReport.java android/tests/*.java
+java -ea -cp "$classes" com.uc2android.DiscFilesTest
+java -ea -cp "$classes" com.uc2android.BugReportTest
+```
 
 Optional CMake switches for the Android runtime:
 
